@@ -17,10 +17,10 @@ COPY demo/pom.xml demo/pom.xml
 COPY demo/src demo/src
 COPY scripts ./scripts
 COPY demo/wsfed.json demo/wsfed.json
-# iya-pep is installed from commit d2bbf5ee73a93ec3b2aeb01219fc093fbb41c645 before this library's tests.
+# iya-pep is installed from commit 1bcff484fec3311e4320ff3cab296fecb02c3cb4 before this library's tests.
 RUN git init /tmp/iya-pep-java \
  && git -C /tmp/iya-pep-java remote add origin https://github.com/rcbj/iya-pep-java.git \
- && git -C /tmp/iya-pep-java fetch --depth 1 origin d2bbf5ee73a93ec3b2aeb01219fc093fbb41c645 \
+ && git -C /tmp/iya-pep-java fetch --depth 1 origin 1bcff484fec3311e4320ff3cab296fecb02c3cb4 \
  && git -C /tmp/iya-pep-java checkout --detach FETCH_HEAD \
  && mvn -B -DskipTests -f /tmp/iya-pep-java/pom.xml install \
  && rm -rf /tmp/iya-pep-java
@@ -36,7 +36,7 @@ COPY demo/src demo/src
 # The same install as the test stage: the demo package resolves com.iyasec:iya-pep.
 RUN git init /tmp/iya-pep-java \
  && git -C /tmp/iya-pep-java remote add origin https://github.com/rcbj/iya-pep-java.git \
- && git -C /tmp/iya-pep-java fetch --depth 1 origin d2bbf5ee73a93ec3b2aeb01219fc093fbb41c645 \
+ && git -C /tmp/iya-pep-java fetch --depth 1 origin 1bcff484fec3311e4320ff3cab296fecb02c3cb4 \
  && git -C /tmp/iya-pep-java checkout --detach FETCH_HEAD \
  && mvn -B -DskipTests -f /tmp/iya-pep-java/pom.xml install \
  && rm -rf /tmp/iya-pep-java
