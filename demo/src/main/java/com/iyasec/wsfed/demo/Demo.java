@@ -238,7 +238,7 @@ public final class Demo {
         }
 
         /** The local sessions whose person or email is the event subject's. None for a subject naming neither. */
-        List<String> sessionsOf(Map<String, String> subject) {
+        private List<String> sessionsOf(Map<String, String> subject) {
             List<String> out = new ArrayList<>();
             if (subject == null) return out;
             String person = subject.get("person");
