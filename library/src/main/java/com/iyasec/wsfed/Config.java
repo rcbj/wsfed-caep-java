@@ -94,6 +94,7 @@ public final class Config {
         }
         if (config.containsKey("pep") && config.get("pep") != null) {
             if (!(config.get("pep") instanceof Map<?, ?> raw)) throw new WsFedError("config", "pep must be an object");
+            PepSupport.require();
             Map<String, Object> section = new LinkedHashMap<>();
             raw.forEach((key, value) -> section.put(String.valueOf(key), value));
             if (section.get("assertionKey") instanceof String key) section.put("assertionKey", assertionKeyPath(key, base));

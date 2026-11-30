@@ -364,10 +364,10 @@ def ssf_calls(files: dict, base: str) -> list[dict]:
     ]
 
 
-def plan_for(files: dict, base: str, test_user: str, with_attribute: bool = False) -> list[dict]:
+def plan_for(files: dict, base: str, test_user: str) -> list[dict]:
     calls = [
         {"method": "POST", "path": f"{base}/admin-api/applications/create", "why": f"register the relying party {files['realm']}",
-         "body": {"identifier": files["realm"], "name": "wsfed-caep-nodejs demo", "protocols": ["wsfed"],
+         "body": {"identifier": files["realm"], "name": "wsfed-caep-java demo", "protocols": ["wsfed"],
                   "fields": {"wsfedRealm": [files["realm"]], "wsfedReplyUrl": [files["reply_url"]]}}},
         {"method": "POST", "path": f"{base}/admin-api/applications/add", "why": "(only if it already exists) register the reply URL on it",
          "body": {"application": files["realm"], "attribute": "wsfedReplyUrl", "value": files["reply_url"]}},
@@ -378,14 +378,13 @@ def plan_for(files: dict, base: str, test_user: str, with_attribute: bool = Fals
         calls[3:3] = ssf_calls(files, base)
     if test_user:
         calls.append({"method": "POST", "path": f"{base}/admin-api/users/create", "why": f"create the test user {test_user}", "body": {"username": test_user}})
-        # attr1 is only part of a --pep run. An older iya-sts answers 404 for these paths, and the
-        # nightly (no --pep) must keep registering against that iya-sts.
-        if with_attribute:
-            calls.append({"method": "POST", "path": f"{base}/admin-api/policies/define-person-attribute",
-                          "why": f"define the realm's custom attribute {TEST_ATTRIBUTE} (an admin:security token; unless it is defined)",
-                          "body": {"name": TEST_ATTRIBUTE, "label": "Attribute 1", "syntax": "string", "multiValued": False}})
-            calls.append({"method": "POST", "path": f"{base}/admin-api/users/set-attribute", "why": f"give {test_user} {TEST_ATTRIBUTE}={TEST_ATTRIBUTE_VALUE}",
-                          "body": {"user": test_user, "attribute": TEST_ATTRIBUTE, "value": TEST_ATTRIBUTE_VALUE}})
+        # attr1 whenever there is a test user, as the Rust library: /attribute-protected is
+        # decided on it.
+        calls.append({"method": "POST", "path": f"{base}/admin-api/policies/define-person-attribute",
+                      "why": f"define the realm's custom attribute {TEST_ATTRIBUTE} (an admin:security token; unless it is defined)",
+                      "body": {"name": TEST_ATTRIBUTE, "label": "Attribute 1", "syntax": "string", "multiValued": False}})
+        calls.append({"method": "POST", "path": f"{base}/admin-api/users/set-attribute", "why": f"give {test_user} {TEST_ATTRIBUTE}={TEST_ATTRIBUTE_VALUE}",
+                      "body": {"user": test_user, "attribute": TEST_ATTRIBUTE, "value": TEST_ATTRIBUTE_VALUE}})
     return calls
 
 
@@ -777,7 +776,7 @@ def setup_pep(api, get, files: dict, config_path: str, name: str, mode: str) -> 
     print(f"Wrote a {mode} pep section into {config_path}.")
 
 
-def _generate_keys(config_path: str) -> None:
+def _generate_keys(config_path: str, realm: str = "") -> None:
     """The key pair is made by the Java CLI inside the demo image. This script does not run Java
     or Maven on the host, and it does not import a Python package."""
     raise SystemExit(
@@ -786,7 +785,7 @@ def _generate_keys(config_path: str) -> None:
         "    -v \"$PWD/demo:/app/demo\" \\\n"
         "    wsfed-caep-java-demo \\\n"
         "    java -cp 'wsfed-caep.jar:dependency/*' \\\n"
-        "    com.iyasec.wsfed.Cli generate-keys --config demo/wsfed.json"
+        "    com.iyasec.wsfed.Cli generate-keys --config demo/wsfed.json" + (f" --realm {realm}" if realm else "")
     )
 
 
@@ -808,7 +807,7 @@ def main(argv: list[str] | None = None) -> None:
         if files["idp_ca"]:
             print(f"# would save {origin}'s listener CA trust chain to {files['idp_ca']}")
         print(f"# would write {files['rp_metadata']}")
-        for call in plan_for(files, base, args["test_user"], bool(args["pep"])):
+        for call in plan_for(files, base, args["test_user"]):
             print(f"{call['method']} {call['path']}  # {call['why']}")
             if call.get("body") is not None:
                 print(json.dumps(call["body"], indent=2))
@@ -818,7 +817,7 @@ def main(argv: list[str] | None = None) -> None:
         return
     if not Path(files["key"]).exists() and not Path(files["cert"]).exists():
         print("No key pair yet; generating one.")
-        _generate_keys(args["config"])
+        _generate_keys(args["config"], files["realm"])
     ca = None
     if files["idp_ca"]:
         try:
@@ -894,8 +893,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Saved the IdP metadata to {files['idp_metadata']}")
     if args["test_user"]:
         _ensure_user(base, ca, token, args["test_user"], api, Path(files["key"]).parent)
-        if args["pep"]:
-            set_test_attribute(api, args["test_user"])
+        set_test_attribute(api, args["test_user"])
     if args["pep"]:
         setup_pep(api, get, files, args["config"], args["pep_name"], args["pep"])
         print(f"pep:  {args['pep_name']}, {args['pep']} (GET /orders/<id> needs a sign-in with an acr; any other method is denied;")

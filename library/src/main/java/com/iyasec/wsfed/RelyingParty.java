@@ -22,7 +22,6 @@ import java.util.Set;
 import com.iyasec.pep.Access;
 import com.iyasec.pep.Decision;
 import com.iyasec.pep.Pep;
-import com.iyasec.pep.PepException;
 import com.iyasec.wsfed.pep.EmbeddedPep;
 import com.iyasec.wsfed.ssf.SignalsReceiver;
 
@@ -116,14 +115,11 @@ public final class RelyingParty {
     }
 
     private void startPep() {
+        // com.iyasec:iya-pep is optional: without a pep section nothing here
+        // loads it (Config refused a section without the package).
+        if (config.pep == null) return;
         String issuer = idp == null || idp.entityId == null ? "" : idp.entityId;
-        pep = EmbeddedPep.build(config, issuer);
-        if (pep == null) return;
-        try {
-            pep.start();
-        } catch (PepException err) {
-            throw new WsFedError("config", err.detail(), err);
-        }
+        pep = EmbeddedPep.buildAndStart(config, issuer);
     }
 
     public IdpMetadata getIdp() {
