@@ -6,6 +6,8 @@ package com.iyasec.wsfed;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.iyasec.pep.Access;
+import com.iyasec.pep.Decision;
 import com.iyasec.wsfed.demo.Demo;
 import com.iyasec.wsfed.ssf.SignalsReceiver;
 import com.sun.net.httpserver.HttpServer;
@@ -78,6 +80,8 @@ class HttpDemoTest {
         String page = errorBody(denied);
         assertTrue(page.contains("<h1>No decision</h1>"));
         assertTrue(page.contains("could not decide"));
+        assertTrue(page.contains("acct-menu"));
+        assertTrue(page.contains("Attribute-protected"));
         assertEquals(403, open("POST", "/orders/42", "", "sid=" + sid).getResponseCode());
     }
 
@@ -101,6 +105,12 @@ class HttpDemoTest {
         HttpURLConnection home = open("GET", "/", null, "sid=" + sid);
         String page = new String(home.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         assertTrue(page.contains("Signed in as <strong>alice-1234</strong>"));
+        assertTrue(page.contains("class=\"menu-name\""));
+        assertTrue(page.contains("href=\"/login?prompt=login\""));
+        assertTrue(page.contains("Sign in with another account"));
+        assertTrue(page.contains("action=\"/logout\""));
+        assertTrue(page.contains(">Attribute-protected</a>"));
+        assertTrue(page.contains(">Order 42</a>"));
         assertTrue(page.contains(StubIdp.IDP_ENTITY));
         HttpURLConnection cleanup = open("GET", "/wsfed?wa=wsignoutcleanup1.0", null, "sid=" + sid);
         assertEquals("image/gif", cleanup.getHeaderField("Content-Type"));
@@ -163,6 +173,52 @@ class HttpDemoTest {
         assertEquals("https://schemas.openid.net/secevent/caep/event-type/session-revoked", ((Map<?, ?>) events.get(2)).get("type"));
         assertEquals("rev-1", ((Map<?, ?>) events.get(2)).get("jti"));
         assertTrue(!endedRaw.contains("token") && !endedRaw.contains("wresult"));
+    }
+
+    @Test
+    void theMenuNamesTheUsernameAndAnotherAccountAsksAgain() throws Exception {
+        WsFedLogin login = new WsFedLogin();
+        login.nameId = "urn:opaque:7";
+        assertEquals("urn:opaque:7", Demo.displayName(login));
+        login.attributes.put("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name", List.of("alice"));
+        assertEquals("alice", Demo.displayName(login));
+        login.attributes.put("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn", List.of("alice@corp"));
+        assertEquals("alice@corp", Demo.displayName(login));
+        login.attributes.put("urn:example:username", List.of("ali"));
+        assertEquals("ali", Demo.displayName(login));
+        login.attributeFriendlyNames.put("urn:oid:0.9.2342.19200300.100.1.99", "preferred_username");
+        WsFedLogin friendly = new WsFedLogin();
+        friendly.nameId = "urn:opaque:8";
+        friendly.attributes.put("urn:oid:0.9.2342.19200300.100.1.99", List.of("bob"));
+        friendly.attributeFriendlyNames.put("urn:oid:0.9.2342.19200300.100.1.99", "preferred_username");
+        assertEquals("bob", Demo.displayName(friendly));
+        String menu = Demo.userMenu(login);
+        assertTrue(menu.contains("class=\"menu-name\""));
+        assertTrue(menu.contains(">ali</span>"));
+        assertTrue(menu.contains("href=\"/login?prompt=login\""));
+        assertTrue(menu.contains("Sign in with another account"));
+        assertTrue(menu.contains("action=\"/logout\""));
+        assertTrue(!menu.contains("urn:opaque:7"));
+
+        HttpURLConnection again = open("GET", "/login?prompt=login", null, null);
+        assertEquals("0", query(URI.create(again.getHeaderField("Location")).getRawQuery()).get("wfresh"));
+        HttpURLConnection plain = open("GET", "/login", null, null);
+        assertTrue(!query(URI.create(plain.getHeaderField("Location")).getRawQuery()).containsKey("wfresh"));
+
+        String order = Demo.decisionPage(Access.of("read", "order", "42"), Decision.permit(List.of(), List.of()));
+        assertTrue(order.contains("<h1>Order 42</h1>"));
+        String allowed = Demo.decisionPage(Access.of("read", "attribute-protected", "attr1"), Decision.permit(List.of(), List.of()));
+        assertTrue(allowed.contains("<h1>Allowed</h1>"));
+        String denied = Demo.decisionPage(Access.of("read", "attribute-protected", "attr1"), Decision.deny("attr1"));
+        assertTrue(denied.contains("<h1>Not allowed</h1>"));
+        assertTrue(denied.contains("The PEP denied it"));
+        assertTrue(!denied.contains("could not decide"));
+        String missing = Demo.decisionPage(Access.of("write", "order", "42"), Decision.unavailable("no policy is held yet"));
+        assertTrue(missing.contains("<h1>No decision</h1>"));
+        assertTrue(missing.contains("could not decide"));
+        assertTrue(!missing.contains("<h1>Not allowed</h1>"));
+        String writeDenied = Demo.decisionPage(Access.of("write", "order", "42"), Decision.deny("no"));
+        assertTrue(writeDenied.contains("<h1>Not allowed</h1>"));
     }
 
     @Test

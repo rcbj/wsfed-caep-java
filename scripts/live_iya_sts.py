@@ -49,6 +49,14 @@ within PEP_FLIP_TIMEOUT seconds (30) the GET must be 403 because
 pep-policies-changed arrived (the fallback poll stays at 300 s, so via is
 event). The result JSON has pep.central and pep.local.
 
+--authzen (or LIVE_AUTHZEN=1) runs scripts/live_authzen.py instead: a fresh
+iya-sts gets this library's AuthZEN table, and a Maven test (never on the
+host) requires a central PEP and a local PEP to agree on every case, and
+with the table. --ui (or LIVE_UI=1) runs scripts/live_ui.py instead: the same
+provisioning with --pep local, then a headless browser. The allowed user sees
+200 on /attribute-protected and /orders/42; the denied user sees 403 on
+/attribute-protected, 200 on GET /orders/42 and 403 on POST /orders/42.
+
 IYA_STS_URL, when set, uses an iya-sts that is already running and does not
 stop it. This script never removes iya-sts-live-main, iya-sts-live-probe, or a
 container whose name starts with sts. Otherwise it clones main (or builds
@@ -596,7 +604,7 @@ def wait_for(driver, predicate, what):
     raise RuntimeError(f"timed out waiting for {what}: {json.dumps(last)[:600]}")
 
 
-def prepare_sts(sts_port):
+def prepare_sts(sts_port, secret=None, name=None):
     given = os.environ.get("IYA_STS_URL", "").rstrip("/")
     if given:
         print(f"using {given}", flush=True)
@@ -614,7 +622,10 @@ def prepare_sts(sts_port):
             source = cloned
         image = "iya-sts-live:main"
         docker("build", "-t", image, source)
-    name = "iya-sts-live-" + PROFILE["repo"]
+    if secret:
+        # -e NAME below reads this process's environment. The value is not printed.
+        os.environ["STS_ADMIN_API_CLIENT_SECRET"] = secret
+    name = name or ("iya-sts-live-" + PROFILE["repo"])
     docker_rm(name)
     docker(
         "run", "-d", "--name", name,
@@ -821,6 +832,75 @@ def flip_check(driver, client, sts_origin, token, application):
     return result
 
 
+def checked_ports(sts_port, demo_port, sts_given):
+    bound = [demo_port] if sts_given else [sts_port, demo_port]
+    if any(port in FORBIDDEN_PORTS for port in bound) or len(set(bound)) != len(bound):
+        raise SystemExit("LIVE_STS_PORT and LIVE_DEMO_PORT must not bind 3000, 8081, or 18481-18495")
+
+
+def provision(work, sts_origin, demo_origin, username, password, secret, image, pep=None, denied_password=None):
+    """What a user does, in order: the checkout copied to a build context, the demo image built,
+    the key pair generated inside it, the install script (with --pep `pep`), the image built
+    again with the trust chain, and the image's demo/generated checked. With a
+    `denied_password`, the denied test user is created after the install script. Answers what
+    the demo needs to run. `mounts` is the -v list start_demo takes. No secret is printed."""
+    os.environ["ADMIN_API_CLIENT_SECRET"] = secret
+    os.environ["STS_ADMIN_API_CLIENT_SECRET"] = secret
+    os.environ[PROFILE["password_env"]] = password
+    context = work / "context"
+    copy_context(context)
+    demo_dir = context / "demo"
+    config = demo_dir / "wsfed.json"
+    rewrite_config(config, config, sts_origin, demo_origin)
+    # Built once without a chain (as a fresh clone would be) for the key pair;
+    # the install script writes the chain where idpCa names it; built again,
+    # which changes only the demo/ layer.
+    docker("build", "-t", image, str(context))
+    generate_keys(image, demo_dir, config)
+    configure_demo(context, config, sts_origin, demo_origin, username, pep=pep)
+    ca_file = demo_dir / "generated" / "idp-ca.pem"
+    if "BEGIN CERTIFICATE" not in (ca_file.read_text(encoding="utf-8") if ca_file.exists() else ""):
+        raise RuntimeError(f"the install script did not write {ca_file}")
+    pep_result = {}
+    pep_key = demo_dir / PEP_KEY
+    if pep:
+        if not pep_key.exists():
+            raise RuntimeError("the install script did not make the PEP's key")
+        written = json.loads(config.read_text(encoding="utf-8"))
+        if (written.get("pep") or {}).get("mode") != pep:
+            raise RuntimeError(f"the install script did not write a {pep} pep section: {json.dumps(written.get('pep'))}")
+        pep_result["application"] = local_copy(config, demo_dir / PEP_LOCAL_CONFIG) if pep == "central" else written["realm"]
+        pep_result["name"] = written["pep"]["name"]
+    if denied_password:
+        create_denied_user(Client(ca_file), sts_origin, secret, denied_password)
+    docker("build", "-t", image, str(context))
+    baked = docker("run", "--rm", image, "cat", "/app/demo/generated/idp-ca.pem", capture_output=True).stdout
+    if baked != ca_file.read_text(encoding="utf-8"):
+        raise RuntimeError("the demo image does not carry the chain the install script wrote")
+    generated = docker("run", "--rm", image, "ls", "-A", "/app/demo/generated", capture_output=True).stdout.split()
+    if generated != ["idp-ca.pem"]:
+        raise RuntimeError(f"the demo image's /app/demo/generated holds {generated}, not only the trust chain")
+    chain_count = baked.count("BEGIN CERTIFICATE")
+    print(f"the demo image carries the {chain_count}-certificate chain at /app/demo/generated/idp-ca.pem, and no key", flush=True)
+    mounts = []
+    for name in ("rp.key", "rp.crt", "idp-metadata.xml", "ssf-client.key", "ssf-client.crt"):
+        source = demo_dir / "generated" / name
+        if name.startswith("ssf-client.") and not source.exists():
+            continue
+        mounts += ["-v", f"{source}:/app/demo/generated/{name}:ro"]
+    if pep:
+        mounts += ["-v", f"{pep_key}:/app/demo/{PEP_KEY}:ro"]
+    return {
+        "demo_dir": demo_dir,
+        "config": config,
+        "ca_file": ca_file,
+        "pep": pep_result,
+        "mounts": mounts,
+        "chain_count": chain_count,
+        "ssfClientCertificate": (demo_dir / "generated" / "ssf-client.crt").exists(),
+    }
+
+
 def start_demo(image, demo_name, demo_port, demo_origin, mount_args, env=None):
     """A fresh demo container. mount_args are already -v source:target:ro pairs."""
     docker_rm(demo_name)
@@ -851,12 +931,16 @@ def start_demo(image, demo_name, demo_port, demo_origin, mount_args, env=None):
 
 
 def main():
+    if "--authzen" in sys.argv[1:] or os.environ.get("LIVE_AUTHZEN", "") in ("1", "true", "yes"):
+        import live_authzen
+        return live_authzen.main()
+    if "--ui" in sys.argv[1:] or os.environ.get("LIVE_UI", "") in ("1", "true", "yes"):
+        import live_ui
+        return live_ui.main()
     sts_port = int(os.environ.get("LIVE_STS_PORT") or 18553)
     demo_port = int(os.environ.get("LIVE_DEMO_PORT") or 18653)
     sts_given = bool(os.environ.get("IYA_STS_URL", "").strip())
-    bound = [demo_port] if sts_given else [sts_port, demo_port]
-    if any(port in FORBIDDEN_PORTS for port in bound) or len(set(bound)) != len(bound):
-        raise SystemExit("LIVE_STS_PORT and LIVE_DEMO_PORT must not bind 3000, 8081, or 18481-18495")
+    checked_ports(sts_port, demo_port, sts_given)
     pep = "--pep" in sys.argv[1:] or os.environ.get("LIVE_PEP", "") in ("1", "true", "yes")
     secret = os.environ.get("ADMIN_API_CLIENT_SECRET") or os.environ.get("STS_ADMIN_API_CLIENT_SECRET") or secrets.token_urlsafe(24)
     password = os.environ.get(PROFILE["password_env"]) or secrets.token_urlsafe(18)
@@ -875,48 +959,9 @@ def main():
     try:
         wait_port(urllib.parse.urlsplit(sts_origin).port or 443, 120)
         wait_ready(sts_origin, 90)
-        context = work / "context"
-        copy_context(context)
-        demo_dir = context / "demo"
-        config = demo_dir / "wsfed.json"
-        rewrite_config(config, config, sts_origin, demo_origin)
-        # Built once without a chain (as a fresh clone would be) for the key pair;
-        # the install script writes the chain where idpCa names it; built again,
-        # which changes only the demo/ layer.
-        docker("build", "-t", image, str(context))
-        generate_keys(image, demo_dir, config)
-        configure_demo(context, config, sts_origin, demo_origin, username, pep="central" if pep else None)
-        ca_file = demo_dir / "generated" / "idp-ca.pem"
-        if "BEGIN CERTIFICATE" not in (ca_file.read_text(encoding="utf-8") if ca_file.exists() else ""):
-            raise RuntimeError(f"the install script did not write {ca_file}")
-        pep_result = {}
-        pep_key = demo_dir / PEP_KEY
-        if pep:
-            if not pep_key.exists():
-                raise RuntimeError("the install script did not make the PEP's key")
-            written = json.loads(config.read_text(encoding="utf-8"))
-            if (written.get("pep") or {}).get("mode") != "central":
-                raise RuntimeError(f"the install script did not write a central pep section: {json.dumps(written.get('pep'))}")
-            pep_result["application"] = local_copy(config, demo_dir / PEP_LOCAL_CONFIG)
-            pep_result["name"] = written["pep"]["name"]
-            create_denied_user(Client(ca_file), sts_origin, secret, denied_password)
-        docker("build", "-t", image, str(context))
-        baked = docker("run", "--rm", image, "cat", "/app/demo/generated/idp-ca.pem", capture_output=True).stdout
-        if baked != ca_file.read_text(encoding="utf-8"):
-            raise RuntimeError("the demo image does not carry the chain the install script wrote")
-        generated = docker("run", "--rm", image, "ls", "-A", "/app/demo/generated", capture_output=True).stdout.split()
-        if generated != ["idp-ca.pem"]:
-            raise RuntimeError(f"the demo image's /app/demo/generated holds {generated}, not only the trust chain")
-        chain_count = baked.count("BEGIN CERTIFICATE")
-        print(f"the demo image carries the {chain_count}-certificate chain at /app/demo/generated/idp-ca.pem, and no key", flush=True)
-        mounts = []
-        for name in ("rp.key", "rp.crt", "idp-metadata.xml", "ssf-client.key", "ssf-client.crt"):
-            source = demo_dir / "generated" / name
-            if name.startswith("ssf-client.") and not source.exists():
-                continue
-            mounts += ["-v", f"{source}:/app/demo/generated/{name}:ro"]
-        if pep:
-            mounts += ["-v", f"{pep_key}:/app/demo/{PEP_KEY}:ro"]
+        made = provision(work, sts_origin, demo_origin, username, password, secret, image,
+                         pep="central" if pep else None, denied_password=denied_password)
+        ca_file, mounts, chain_count, pep_result = made["ca_file"], made["mounts"], made["chain_count"], made["pep"]
         start_demo(image, demo_name, demo_port, demo_origin, mounts)
         client = Client(ca_file)
         driver = Driver(client, sts_origin, demo_origin, username, password)
@@ -954,7 +999,7 @@ def main():
             "idpCaInImage": chain_count,
             "keysInImage": False,
             "trustChain": "demo/generated/idp-ca.pem, baked into the demo image",
-            "ssfClientCertificate": (demo_dir / "generated" / "ssf-client.crt").exists(),
+            "ssfClientCertificate": made["ssfClientCertificate"],
             "events": finished.get("events"),
         }
         if pep:

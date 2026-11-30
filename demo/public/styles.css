@@ -2,3 +2,7 @@
 /* SPDX-License-Identifier: MIT */
 body { font-family: sans-serif; margin: 2rem; }
 a.button, button { padding: 0.4rem 0.8rem; }
+.site-nav a { margin-right: 0.75rem; }
+.acct-menu { display: inline-block; margin-left: 1rem; }
+.acct-menu > summary { cursor: pointer; }
+.acct-menu .menu { background: #fff; border: 1px solid #ccc; padding: 0.5rem 0.75rem; }

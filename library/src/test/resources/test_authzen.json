@@ -1,9 +1,9 @@
 {
   "about": [
     "This library's own AuthZEN table for the embedded Remote PEP (#40). Every case runs through",
-    "RelyingParty::decide or decide_session with a Login and an Access. Offline, src/test_authzen.rs",
+    "RelyingParty.decide or decideSession with a WsFedLogin and an Access. Offline, AuthzenTest",
     "runs it in local mode against a stub PDP serving these rows and the XACML in",
-    "src/test_authzen_policies.json (made from the ALFA below by iya-sts's own compiler:",
+    "library/src/test/resources/test_authzen_policies.json (made from the ALFA below by iya-sts's own compiler:",
     "python3 scripts/live_authzen.py --compile). Live, scripts/live_authzen.py gives iya-sts the",
     "rows and the ALFA, and every case must answer the same in central and local mode, and as",
     "expected here. {{application}} is the application the PEP is bound to (the realm)."

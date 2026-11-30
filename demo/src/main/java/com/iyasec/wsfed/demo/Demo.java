@@ -88,7 +88,13 @@ public final class Demo {
             if ("/healthz".equals(path) && "GET".equals(method)) return text(200, "text/plain", "ok");
             if ("/live-status".equals(path) && "GET".equals(method)) return liveStatus(sid);
             if ("/login".equals(path) && "GET".equals(method)) {
-                RelyingParty.LoginRequest request = rp.login(Map.of("relayState", "/"));
+                // "Sign in with another account" asks the identity provider to
+                // authenticate again (wfresh=0) rather than reuse its session.
+                boolean again = "login".equals(queryParam(target, "prompt"));
+                Map<String, Object> options = new LinkedHashMap<>();
+                options.put("relayState", "/");
+                if (again) options.put("forceAuthn", Boolean.TRUE);
+                RelyingParty.LoginRequest request = rp.login(options);
                 return new Result(302, List.of(
                         new String[] {"location", request.url},
                         new String[] {"set-cookie", pending(sign(request.id), 600)}), new byte[0]);
@@ -149,9 +155,8 @@ public final class Demo {
                 WsFedLogin who = sid == null ? null : sessions.get(sid);
                 String page = who == null
                         ? "<p><a href=\"/login\">Sign in with WS-Federation</a></p>"
-                        : "<p>Signed in as <strong>" + esc(who.nameId) + "</strong> by " + esc(who.issuer) + ".</p>"
-                        + "<form method=\"post\" action=\"/logout\"><button>Sign out</button></form>";
-                return text(200, "text/html; charset=utf-8", shell("<h1>WS-Federation</h1>" + page));
+                        : "<p>Signed in as <strong>" + esc(displayName(who)) + "</strong> by " + esc(who.issuer) + ".</p>";
+                return text(200, "text/html; charset=utf-8", shell("<h1>WS-Federation</h1>" + page, who));
             }
             if ("/styles.css".equals(path) && "GET".equals(method)) {
                 try {
@@ -167,7 +172,8 @@ public final class Demo {
 
         private Result liveStatus(String sid) {
             WsFedLogin who = sid == null ? null : sessions.get(sid);
-            String subject = who == null || who.nameId == null ? null : who.nameId;
+            String subject = who == null ? null : displayName(who);
+            if (subject != null && subject.isEmpty()) subject = null;
             List<Map<String, String>> recorded = new ArrayList<>();
             for (Map<String, String> event : events) {
                 Map<String, String> row = new LinkedHashMap<>();
@@ -216,21 +222,9 @@ public final class Demo {
          */
         private Result enforce(String sid, Access access) {
             WsFedLogin who = sid == null ? null : sessions.get(sid);
-            if (who == null) return text(401, "text/html; charset=utf-8", shell("<h1>Sign in</h1><p>Sign in to continue.</p>"));
+            if (who == null) return text(401, "text/html; charset=utf-8", shell("<h1>Sign in</h1><p>Sign in to continue.</p>", null));
             Decision decision = receiver == null ? rp.decide(who, access) : rp.decideSession(receiver, sid, who, access);
-            String heading;
-            String detail;
-            if (decision.isPermit()) {
-                heading = "order".equals(access.resourceType) ? "Order" : "Allowed";
-                detail = "Permitted.";
-            } else if (decision.kind() == Decision.Kind.DENY) {
-                heading = "Not allowed";
-                detail = decision.why();
-            } else {
-                heading = "No decision";
-                detail = "could not decide: " + decision.why();
-            }
-            return text(decision.httpStatus(), "text/html; charset=utf-8", shell("<h1>" + esc(heading) + "</h1><p>" + esc(detail) + "</p>"));
+            return text(decision.httpStatus(), "text/html; charset=utf-8", shell(decisionPage(access, decision), who));
         }
 
         private Result pepStatus() {
@@ -243,11 +237,13 @@ public final class Demo {
                     new String[] {"cache-control", "no-store"}), Json.stringify(body).getBytes(StandardCharsets.UTF_8));
         }
 
-        private static String shell(String main) {
+        private static String shell(String main, WsFedLogin who) {
+            String menu = who == null ? "" : userMenu(who);
             return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>WS-Federation</title>"
                     + "<link rel=\"stylesheet\" href=\"/styles.css\"></head><body>"
                     + "<nav class=\"site-nav\"><a href=\"/\">Home</a> <a href=\"/orders/42\">Order 42</a> "
-                    + "<a href=\"/attribute-protected\">Attribute</a></nav><main>" + main + "</main></body></html>";
+                    + "<a href=\"/attribute-protected\">Attribute-protected</a></nav>" + menu
+                    + "<main>" + main + "</main></body></html>";
         }
 
         private String pending(String value, int age) {
@@ -275,6 +271,115 @@ public final class Demo {
                 throw new IllegalStateException(err);
             }
         }
+    }
+
+    /**
+     * The protected page's heading and explanation. A permit on an order is
+     * {@code Order} plus the id. A deny says the PEP denied it. Unavailable
+     * says the PEP could not decide.
+     */
+    public static String decisionPage(Access access, Decision decision) {
+        String heading;
+        String detail;
+        if (decision.isPermit()) {
+            if ("order".equals(access.resourceType)) {
+                heading = "Order " + access.resourceId;
+                detail = "The PEP permitted <code>" + esc(access.action) + "</code>.";
+            } else {
+                heading = "Allowed";
+                detail = "The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.";
+            }
+        } else if (decision.kind() == Decision.Kind.DENY) {
+            heading = "Not allowed";
+            detail = "order".equals(access.resourceType)
+                    ? "The PEP denied <code>" + esc(access.action) + "</code> on order " + esc(access.resourceId) + ": " + esc(decision.why())
+                    : "The PEP denied it: " + esc(decision.why());
+        } else {
+            heading = "No decision";
+            detail = "The PEP could not decide: " + esc(decision.why());
+        }
+        return "<h1>" + esc(heading) + "</h1><p>" + detail + "</p>";
+    }
+
+    /**
+     * Who a sign-in is, as the heading, the menu and {@code /live-status}
+     * name them: a {@code username} claim, else {@code upn}, else {@code name}
+     * (iya-sts's directory uid), else {@code preferred_username}. The NameID
+     * only when no claim names them. {@code nameidentifier} is the opaque sub
+     * and is not used.
+     */
+    public static String displayName(WsFedLogin login) {
+        if (login == null) return "";
+        String named = attributeNamed(login, "username", "upn", "name", "preferred_username");
+        if (!named.isEmpty()) return named;
+        return login.nameId == null ? "" : login.nameId;
+    }
+
+    /** The top bar's account menu: the signed-in name, another account, and sign-out. */
+    public static String userMenu(WsFedLogin login) {
+        String name = displayName(login);
+        String initial = "?";
+        for (int i = 0; i < name.length(); ) {
+            int cp = name.codePointAt(i);
+            if (Character.isLetterOrDigit(cp)) {
+                initial = new String(Character.toChars(Character.toUpperCase(cp)));
+                break;
+            }
+            i += Character.charCount(cp);
+        }
+        String shown = esc(name);
+        String mark = esc(initial);
+        return "<details class=\"acct-menu\"><summary aria-label=\"Account menu\">"
+                + "<span class=\"avatar\" aria-hidden=\"true\">" + mark + "</span>"
+                + "<span class=\"menu-name\" title=\"" + shown + "\">" + shown + "</span>"
+                + "<span class=\"caret\" aria-hidden=\"true\">▾</span></summary>"
+                + "<div class=\"menu\" role=\"menu\"><p class=\"menu-head\">Signed in</p>"
+                + "<a class=\"menu-row\" role=\"menuitem\" href=\"/login?prompt=login\">Sign in with another account</a>"
+                + "<p class=\"muted small menu-note\">The identity provider asks who you are, even if it already knows (<code>wfresh=0</code>).</p>"
+                + "<form method=\"post\" action=\"/logout\"><button class=\"menu-row\" type=\"submit\" role=\"menuitem\">Sign out "
+                + shown + "</button></form></div></details>";
+    }
+
+    /** The first non-empty attribute whose name's last segment, or FriendlyName, is one of {@code names}. */
+    private static String attributeNamed(WsFedLogin login, String... names) {
+        if (login.attributes == null || login.attributes.isEmpty()) return "";
+        List<String> keys = new ArrayList<>(login.attributes.keySet());
+        java.util.Collections.sort(keys);
+        for (String wanted : names) {
+            for (String key : keys) {
+                int cut = Math.max(key.lastIndexOf('/'), Math.max(key.lastIndexOf(':'), key.lastIndexOf('#')));
+                String last = cut >= 0 && cut + 1 < key.length() ? key.substring(cut + 1) : key;
+                String friendly = login.attributeFriendlyNames == null ? "" : login.attributeFriendlyNames.getOrDefault(key, "");
+                if (!last.equalsIgnoreCase(wanted) && !friendly.equalsIgnoreCase(wanted)) continue;
+                List<String> values = login.attributes.get(key);
+                if (values == null) continue;
+                for (String value : values) {
+                    if (value != null && !value.isEmpty()) return value;
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String queryParam(String target, String name) {
+        if (target == null) return "";
+        int q = target.indexOf('?');
+        if (q < 0) return "";
+        String query = target.substring(q + 1);
+        int hash = query.indexOf('#');
+        if (hash >= 0) query = query.substring(0, hash);
+        for (String part : query.split("&")) {
+            if (part.isEmpty()) continue;
+            int eq = part.indexOf('=');
+            String key = eq < 0 ? part : part.substring(0, eq);
+            try {
+                if (!name.equals(java.net.URLDecoder.decode(key, StandardCharsets.UTF_8))) continue;
+                return eq < 0 ? "" : java.net.URLDecoder.decode(part.substring(eq + 1), StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException err) {
+                return "";
+            }
+        }
+        return "";
     }
 
     private Demo() {}
