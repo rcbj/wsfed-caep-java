@@ -46,7 +46,10 @@ import org.junit.jupiter.api.io.TempDir;
 /**
  * The AuthZEN table, decided in process through {@link RelyingParty#decide}
  * and {@link RelyingParty#decideSession}. The catalogue, cases and compiled
- * policy documents are test resources.
+ * policy documents are test resources. {@link #authzenLive} runs only when
+ * {@code WSFED_AUTHZEN_LIVE} names the iya-sts {@code scripts/live_authzen.py}
+ * provisioned, and then central and local must agree with each other and
+ * with the table.
  */
 class AuthzenTest {
     private static final String ACCESS_SUBJECT = "urn:oasis:names:tc:xacml:1.0:subject-category:access-subject";
@@ -130,6 +133,126 @@ class AuthzenTest {
         } finally {
             pdp.close();
         }
+    }
+
+    /**
+     * Run by {@code scripts/live_authzen.py}. Without {@code WSFED_AUTHZEN_LIVE}
+     * it does nothing. With it, one central PEP and one local PEP decide every
+     * case of the named phase against that iya-sts. The findings are one
+     * {@code @@AUTHZEN@@} JSON line. The test fails when central and local
+     * disagree, or either is not the table's answer.
+     */
+    @Test
+    void authzenLive() throws Exception {
+        String described = System.getenv("WSFED_AUTHZEN_LIVE");
+        if (described == null || described.isBlank()) {
+            System.err.println("authzenLive: WSFED_AUTHZEN_LIVE is not set; scripts/live_authzen.py runs this against iya-sts");
+            return;
+        }
+        JsonNode live = Json.MAPPER.readTree(Files.readString(Path.of(described)));
+        JsonNode table = resource("test_authzen.json");
+        String phase = text(live, "phase");
+        String application = text(live, "application");
+        RelyingParty central = null;
+        RelyingParty localParty = null;
+        try {
+            central = liveParty(live, "central");
+            localParty = liveParty(live, "local");
+            waitFor(central, "registered", status -> status.registered);
+            waitFor(localParty, "registered", status -> status.registered);
+            central.pep().pullNow();
+            localParty.pep().pullNow();
+            waitFor(localParty, "held the policy", status -> status.holdsPolicy);
+            SignalsReceiver receiver = new SignalsReceiver("http://127.0.0.1:1", (sessions, event) -> { });
+            ArrayNode rows = Json.array();
+            ArrayNode mismatches = Json.array();
+            int equal = 0;
+            int expected = 0;
+            for (JsonNode kase : cases(table, phase)) {
+                Decision fromCentral = runCase(table, central, receiver, kase, application);
+                Decision fromLocal = runCase(table, localParty, receiver, kase, application);
+                ObjectNode centralAnswer = answerOf(fromCentral);
+                ObjectNode localAnswer = answerOf(fromLocal);
+                boolean same = centralAnswer.equals(localAnswer);
+                boolean right = asExpected(centralAnswer, kase) && asExpected(localAnswer, kase);
+                if (same) equal++;
+                if (right) expected++;
+                ObjectNode row = Json.object();
+                row.put("case", kase.path("id").asText());
+                row.put("phase", phase);
+                row.set("central", centralAnswer);
+                row.set("local", localAnswer);
+                ObjectNode want = Json.object();
+                want.put("decision", kase.path("expect").asText());
+                JsonNode obligations = kase.get("obligations");
+                want.set("obligations", obligations == null ? Json.array() : obligations.deepCopy());
+                row.set("expected", want);
+                row.put("centralWhy", whyOf(fromCentral));
+                row.put("localWhy", whyOf(fromLocal));
+                row.put("equal", same);
+                row.put("asExpected", right);
+                if (!same || !right) mismatches.add(row.deepCopy());
+                rows.add(row);
+            }
+            ObjectNode result = Json.object();
+            result.put("phase", phase);
+            result.put("cases", rows.size());
+            result.put("equal", equal);
+            result.put("asExpected", expected);
+            result.set("mismatches", mismatches);
+            result.set("rows", rows);
+            result.set("central", pepStatus(central));
+            result.set("local", pepStatus(localParty));
+            String line = "@@AUTHZEN@@" + result;
+            // Maven may keep a passing test's stdout in its report. The script reads this file too.
+            Files.writeString(Path.of(described).resolveSibling(Path.of(described).getFileName() + ".result"), line + "\n");
+            System.out.println(line);
+            System.out.flush();
+            List<String> listed = new ArrayList<>();
+            for (JsonNode mismatch : mismatches) {
+                listed.add(mismatch.path("case").asText() + ": central " + mismatch.get("central") + " ("
+                        + mismatch.path("centralWhy").asText() + "), local " + mismatch.get("local") + " ("
+                        + mismatch.path("localWhy").asText() + "), expected " + mismatch.get("expected"));
+            }
+            assertTrue(listed.isEmpty(), "phase " + phase + ": " + listed.size() + " of " + rows.size()
+                    + " cases differ:\n" + String.join("\n", listed));
+        } finally {
+            if (central != null && central.pep() != null) central.pep().stop();
+            if (localParty != null && localParty.pep() != null) localParty.pep().stop();
+        }
+    }
+
+    private static RelyingParty liveParty(JsonNode live, String mode) {
+        JsonNode pepNode = live.path("peps").path(mode);
+        Map<String, Object> pep = new LinkedHashMap<>();
+        pep.put("name", text(pepNode, "name"));
+        pep.put("mode", mode);
+        pep.put("assertionKey", text(pepNode, "key"));
+        pep.put("pollIntervalMs", 1000);
+        pep.put("heartbeatIntervalMs", 30000);
+        pep.put("supportedObligations", List.of("step-up"));
+        Map<String, Object> config = new LinkedHashMap<>();
+        config.put("realm", text(live, "application"));
+        config.put("replyUrl", text(live, "replyUrl"));
+        config.put("signals", Boolean.FALSE);
+        config.put("idpMetadata", "file:" + text(live, "idpMetadata"));
+        config.put("idpCa", "file:" + text(live, "idpCa"));
+        config.put("pep", pep);
+        try {
+            return RelyingParty.create(config);
+        } catch (RuntimeException err) {
+            throw new IllegalStateException("the " + mode + " party: " + err.getMessage(), err);
+        }
+    }
+
+    private static ObjectNode pepStatus(RelyingParty party) {
+        Status status = party.pep().status();
+        ObjectNode out = Json.object();
+        out.put("decisions", status.decisions);
+        out.put("policyCount", status.policyCount);
+        out.put("syncToken", status.syncToken == null ? "" : status.syncToken);
+        out.put("lastError", status.lastError == null ? "" : status.lastError);
+        return out;
     }
 
     private static JsonNode pick(JsonNode spec, JsonNode base, String key) {
