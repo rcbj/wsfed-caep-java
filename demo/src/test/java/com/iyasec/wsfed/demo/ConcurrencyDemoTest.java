@@ -12,6 +12,8 @@ import com.iyasec.wsfed.StubIdp;
 import com.iyasec.wsfed.WsFedLogin;
 import com.iyasec.wsfed.ssf.Events;
 import com.iyasec.wsfed.ssf.SignalsReceiver;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -123,6 +125,101 @@ class ConcurrencyDemoTest {
         }
         assertEquals(0, thrown.get(), "exceptions");
         assertEquals(0, wronglyEnded.get(), "sessions of people the events were not about that were ended");
+    }
+
+    /**
+     * A brand-new browser (no sid) has one sign-in request outstanding and two
+     * replies to it finish at once. The browser keeps one session; the other
+     * reply makes none, so nothing is left signed in or tracked behind a
+     * cookie the browser does not hold. Twenty rounds.
+     */
+    @Test
+    void twoRepliesToOneRequestAtOnceLeaveOneSession() throws Exception {
+        SignalsReceiver.Options options = new SignalsReceiver.Options();
+        SignalsReceiver receiver = new SignalsReceiver("https://idp.test", (ids, event) -> { }, options);
+        Demo.App app = new Demo.App(rp(), receiver);
+        ExecutorService pool = Executors.newFixedThreadPool(2, DAEMON);
+        try {
+            for (int round = 0; round < 20; round++) {
+                String[] request = login(app);
+                List<String> replies = List.of(reply(request[1], "dup-" + round), reply(request[1], "dup-" + round));
+                CyclicBarrier barrier = new CyclicBarrier(2);
+                List<Future<Demo.Result>> futures = new ArrayList<>();
+                for (String form : replies) {
+                    futures.add(pool.submit(() -> {
+                        barrier.await();
+                        return app.handle("POST", "/wsfed", Map.of("cookie", "wsfed_pending=" + request[0]), form.getBytes(StandardCharsets.UTF_8));
+                    }));
+                }
+                int withSid = 0;
+                for (Future<Demo.Result> future : futures) {
+                    Demo.Result result = future.get();
+                    assertEquals(303, result.status, "round " + round);
+                    if (cookie(result, "sid") != null) withSid++;
+                }
+                assertEquals(1, withSid, "sid cookies set in round " + round);
+                assertEquals(round + 1, app.sessions.size(), "sessions after round " + round);
+                int tracked = 0;
+                for (String id : app.sessions.keySet()) if (receiver.isTracked(id)) tracked++;
+                assertEquals(round + 1, tracked, "tracked sessions after round " + round);
+            }
+        } finally {
+            pool.shutdownNow();
+            app.stop();
+        }
+    }
+
+    /** Signing in again in a browser that has a session replaces it: the old one is ended and untracked. */
+    @Test
+    void signingInAgainEndsTheBrowsersPreviousSession() throws Exception {
+        SignalsReceiver receiver = new SignalsReceiver("https://idp.test", (ids, event) -> { }, new SignalsReceiver.Options());
+        Demo.App app = new Demo.App(rp(), receiver);
+        try {
+            String[] first = login(app);
+            String sid = cookie(app.handle("POST", "/wsfed", Map.of("cookie", "wsfed_pending=" + first[0]), reply(first[1], "first").getBytes(StandardCharsets.UTF_8)), "sid");
+            String oldId = sid.substring(0, sid.lastIndexOf('.'));
+            assertTrue(receiver.isTracked(oldId));
+            String[] again = login(app);
+            Demo.Result second = app.handle("POST", "/wsfed", Map.of("cookie", "sid=" + sid + "; wsfed_pending=" + again[0]), reply(again[1], "second").getBytes(StandardCharsets.UTF_8));
+            String newSid = cookie(second, "sid");
+            assertEquals(1, app.sessions.size());
+            assertFalse(app.sessions.containsKey(oldId), "the replaced session is ended");
+            assertFalse(receiver.isTracked(oldId), "the replaced session is untracked");
+            assertTrue(app.sessions.containsKey(newSid.substring(0, newSid.lastIndexOf('.'))));
+        } finally {
+            app.stop();
+        }
+    }
+
+    /** GET /login: the signed pending cookie's value and the wctx. */
+    private static String[] login(Demo.App app) {
+        Demo.Result result = app.handle("GET", "/login", Map.of(), new byte[0]);
+        String location = null;
+        for (String[] header : result.headers) if ("location".equals(header[0])) location = header[1];
+        String wctx = null;
+        for (String part : java.net.URI.create(location).getRawQuery().split("&")) {
+            if (part.startsWith("wctx=")) wctx = java.net.URLDecoder.decode(part.substring(5), StandardCharsets.UTF_8);
+        }
+        return new String[] {cookie(result, "wsfed_pending"), wctx};
+    }
+
+    private static String reply(String wctx, String person) {
+        StubIdp.Options options = new StubIdp.Options();
+        options.nameId = person;
+        options.person = "urn:uuid:" + person;
+        options.email = person + "@example.com";
+        String wresult = StubIdp.wresult(StubIdp.signedAssertion(options).xml, "2005", null, null, 3_600_000);
+        return "wa=wsignin1.0&wresult=" + URLEncoder.encode(wresult, StandardCharsets.UTF_8) + "&wctx=" + URLEncoder.encode(wctx, StandardCharsets.UTF_8);
+    }
+
+    private static String cookie(Demo.Result result, String name) {
+        for (String[] header : result.headers) {
+            if (!"set-cookie".equals(header[0])) continue;
+            String pair = header[1].split(";", 2)[0];
+            int eq = pair.indexOf('=');
+            if (eq > 0 && name.equals(pair.substring(0, eq)) && eq + 1 < pair.length()) return pair.substring(eq + 1);
+        }
+        return null;
     }
 
     static SignalsReceiver.SignalEvent revoked(Map<String, String> subject) {

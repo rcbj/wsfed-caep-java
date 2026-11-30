@@ -45,6 +45,8 @@ import javax.crypto.spec.SecretKeySpec;
  * is not an explicit public URL.
  */
 public final class Demo {
+    /** How long a sign-in request's wsfed_pending cookie lives. */
+    private static final int PENDING_SECONDS = 600;
     private static final byte[] GIF = Base64.getDecoder().decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
 
     public static final class Result {
@@ -70,6 +72,8 @@ public final class Demo {
         public volatile String receiverState = "not configured";
         public final Map<String, WsFedLogin> sessions = new ConcurrentHashMap<>();
         private final List<Map<String, String>> events = new CopyOnWriteArrayList<>();
+        /** Sign-in requests already answered by a session, until their pending cookie expires. */
+        private final Map<String, Long> spent = new ConcurrentHashMap<>();
         private final byte[] secret = new byte[32];
         private final String replyPath;
         private final String secure;
@@ -105,30 +109,39 @@ public final class Demo {
                 RelyingParty.LoginRequest request = rp.login(options);
                 return new Result(302, List.of(
                         new String[] {"location", request.url},
-                        new String[] {"set-cookie", pending(sign(request.id), 600)}), new byte[0]);
+                        new String[] {"set-cookie", pending(sign(request.id), PENDING_SECONDS)}), new byte[0]);
             }
             if (path.equals(replyPath) && rp.isSignOutCleanup(Map.of("method", method, "url", target))) {
-                if (sid != null) {
-                    sessions.remove(sid);
-                    SignalsReceiver current = receiver;
-                    if (current != null) current.untrack(sid);
-                }
+                if (sid != null) end(sid);
                 return new Result(200, List.of(
                         new String[] {"content-type", "image/gif"},
                         new String[] {"set-cookie", "sid=; Path=/; HttpOnly; Max-Age=0" + secure}), GIF);
             }
             if (path.equals(replyPath) && "POST".equals(method)) {
                 try {
+                    String requestId = unsign(cookies.get("wsfed_pending"));
                     WsFedLogin who = rp.handleReply(Map.of(
                             "method", "POST",
                             "url", target,
-                            "body", new String(body == null ? new byte[0] : body, StandardCharsets.UTF_8)), unsign(cookies.get("wsfed_pending")));
+                            "body", new String(body == null ? new byte[0] : body, StandardCharsets.UTF_8)), requestId);
+                    String relay = who.relayState;
+                    String next = relay != null && relay.startsWith("/") && !relay.startsWith("//") ? relay : "/";
+                    // One session per sign-in request. When two replies to the
+                    // same request finish at once (the identity provider posted
+                    // twice), the first to spend the request makes the session
+                    // and the other makes none: the browser keeps one session,
+                    // and no second session is left tracked behind a cookie the
+                    // browser no longer holds.
+                    if (requestId != null && !spend(requestId)) {
+                        return new Result(303, headers(new String[] {"location", next}), new byte[0]);
+                    }
                     String sessionId = Base64.getUrlEncoder().withoutPadding().encodeToString(random(24));
                     sessions.put(sessionId, who);
                     SignalsReceiver current = receiver;
                     if (current != null) current.track(sessionId, who);
-                    String relay = who.relayState;
-                    String next = relay != null && relay.startsWith("/") && !relay.startsWith("//") ? relay : "/";
+                    // The new sid cookie replaces the browser's previous one
+                    // ("Sign in with another account"), so that session ends too.
+                    if (sid != null && !sid.equals(sessionId)) end(sid);
                     return new Result(303, List.of(
                             new String[] {"location", next},
                             new String[] {"set-cookie", pending("", 0)},
@@ -139,11 +152,7 @@ public final class Demo {
                 }
             }
             if ("/logout".equals(path) && "POST".equals(method)) {
-                if (sid != null) {
-                    sessions.remove(sid);
-                    SignalsReceiver current = receiver;
-                    if (current != null) current.untrack(sid);
-                }
+                if (sid != null) end(sid);
                 URI reply = URI.create(rp.config.replyUrl);
                 String origin = reply.getScheme() + "://" + reply.getRawAuthority() + "/";
                 return new Result(303, List.of(
@@ -185,6 +194,23 @@ public final class Demo {
                 }
             }
             return text(404, "text/plain", "Not found");
+        }
+
+        /** Ends one local session: forgotten here and untracked by the receiver. */
+        private void end(String localId) {
+            sessions.remove(localId);
+            SignalsReceiver current = receiver;
+            if (current != null) current.untrack(localId);
+        }
+
+        /**
+         * Marks a sign-in request as answered. True for the first caller only.
+         * An entry is kept as long as the request's wsfed_pending cookie lives.
+         */
+        private boolean spend(String requestId) {
+            long now = System.currentTimeMillis();
+            if (spent.size() > 1000) spent.values().removeIf(until -> until <= now);
+            return spent.putIfAbsent(requestId, now + PENDING_SECONDS * 1000L) == null;
         }
 
         private Result liveStatus(String sid) {
