@@ -776,17 +776,37 @@ def setup_pep(api, get, files: dict, config_path: str, name: str, mode: str) -> 
     print(f"Wrote a {mode} pep section into {config_path}.")
 
 
+def _docker_java_command(image: str, args: list[str]) -> list[str]:
+    """Run the CLI in the demo image. The host does not run java or mvn.
+
+    The configuration's parent is mounted at the same absolute path, so file:generated/rp.key
+    is written into that directory on the host.
+    """
+    rewritten = list(args)
+    config = None
+    for index, arg in enumerate(rewritten):
+        if arg == "--config" and index + 1 < len(rewritten):
+            config = str(Path(rewritten[index + 1]).resolve())
+            rewritten[index + 1] = config
+            break
+    command = ["docker", "run", "--rm", "-i", "--user", f"{os.getuid()}:{os.getgid()}", "--entrypoint", "java"]
+    if config:
+        parent = str(Path(config).parent)
+        command.extend(["-v", f"{parent}:{parent}"])
+    command.extend([image, "-cp", "wsfed-caep.jar:dependency/*", "com.iyasec.wsfed.Cli", *rewritten])
+    return command
+
+
 def _generate_keys(config_path: str, realm: str = "") -> None:
     """The key pair is made by the Java CLI inside the demo image. This script does not run Java
     or Maven on the host, and it does not import a Python package."""
-    raise SystemExit(
-        "No key pair yet. Generate one inside the demo image:\n"
-        "  docker run --rm --user \"$(id -u):$(id -g)\" \\\n"
-        "    -v \"$PWD/demo:/app/demo\" \\\n"
-        "    wsfed-caep-java-demo \\\n"
-        "    java -cp 'wsfed-caep.jar:dependency/*' \\\n"
-        "    com.iyasec.wsfed.Cli generate-keys --config demo/wsfed.json" + (f" --realm {realm}" if realm else "")
-    )
+    image = os.environ.get("WSFED_CLI_IMAGE", "wsfed-caep-java-demo").strip() or "wsfed-caep-java-demo"
+    args = ["generate-keys", "--config", config_path]
+    if realm:
+        args.extend(["--realm", realm])
+    completed = subprocess.run(_docker_java_command(image, args), check=False)
+    if completed.returncode != 0:
+        raise SystemExit(f"generate-keys failed (image {image})")
 
 
 def main(argv: list[str] | None = None) -> None:
