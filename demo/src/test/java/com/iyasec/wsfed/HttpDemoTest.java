@@ -141,7 +141,7 @@ class HttpDemoTest {
     }
 
     @Test
-    void liveStatusRecordsEventsAndSessionRevokedEndsTheOnlySession() throws Exception {
+    void liveStatusRecordsEventsAndSessionRevokedEndsThatPersonsSession() throws Exception {
         String idle = body(open("GET", "/live-status", null, null));
         Map<String, Object> before = Json.object(Json.parse(idle));
         assertEquals(Boolean.FALSE, before.get("signedIn"));
@@ -174,21 +174,32 @@ class HttpDemoTest {
         Map<String, Object> still = Json.object(Json.parse(body(open("GET", "/live-status", null, "sid=" + sid))));
         assertEquals(Boolean.TRUE, still.get("signedIn"));
 
+        // A session-revoked naming nobody this demo knows ends nothing.
+        SignalsReceiver.SignalEvent nobody = new SignalsReceiver.SignalEvent();
+        nobody.type = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
+        nobody.jti = "rev-nobody";
+        nobody.sessions = List.of();
+        nobody.subject = Map.of("idp_session", "unknown-sign-on-session");
+        app.remember(nobody);
+        assertEquals(Boolean.TRUE, Json.object(Json.parse(body(open("GET", "/live-status", null, "sid=" + sid)))).get("signedIn"));
+
+        // iya-sts names the person (iss_sub) beside a sign-on session the index does not know.
         SignalsReceiver.SignalEvent revoked = new SignalsReceiver.SignalEvent();
         revoked.type = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
         revoked.jti = "rev-1";
         revoked.sessions = List.of();
+        revoked.subject = Map.of("person", "urn:uuid:alice", "idp_session", "unknown-sign-on-session");
         app.remember(revoked);
         String endedRaw = body(open("GET", "/live-status", null, "sid=" + sid));
         Map<String, Object> ended = Json.object(Json.parse(endedRaw));
         assertEquals(Boolean.FALSE, ended.get("signedIn"));
         assertEquals(null, ended.get("subject"));
         List<?> events = (List<?>) ended.get("events");
-        assertEquals(3, events.size());
+        assertEquals(4, events.size());
         assertEquals("https://schemas.openid.net/secevent/caep/event-type/credential-change", ((Map<?, ?>) events.get(0)).get("type"));
         assertEquals("cred-1", ((Map<?, ?>) events.get(0)).get("jti"));
-        assertEquals("https://schemas.openid.net/secevent/caep/event-type/session-revoked", ((Map<?, ?>) events.get(2)).get("type"));
-        assertEquals("rev-1", ((Map<?, ?>) events.get(2)).get("jti"));
+        assertEquals("https://schemas.openid.net/secevent/caep/event-type/session-revoked", ((Map<?, ?>) events.get(3)).get("type"));
+        assertEquals("rev-1", ((Map<?, ?>) events.get(3)).get("jti"));
         assertTrue(!endedRaw.contains("token") && !endedRaw.contains("wresult"));
     }
 

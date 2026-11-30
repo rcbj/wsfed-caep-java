@@ -32,9 +32,9 @@ public final class RelyingParty {
     private static final DateTimeFormatter WCT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC);
 
     public final Resolved config;
-    private IdpMetadata idp;
+    private volatile IdpMetadata idp;
     private final MemoryReplayCache replayCache;
-    private Pep pep;
+    private volatile Pep pep;
 
     public RelyingParty(Resolved config, IdpMetadata idp, MemoryReplayCache replayCache) {
         this.config = config;

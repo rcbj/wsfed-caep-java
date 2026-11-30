@@ -11,7 +11,8 @@ credential-change and a session-revoked event, and requires the demo's
 
 iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id.
 The CAEP session-revoked subject names the sign-on session, so the index finds
-nobody. The demo ends its one session from the event handler.
+nobody. The demo's event handler ends the sessions of the person the subject's
+user names (the signed-in user here), and no other.
 
 The unit suite stays `docker build --target test`. This file is the live half.
 It uses the host's Python and Docker. The demo runs in a container. Key

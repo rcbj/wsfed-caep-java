@@ -100,8 +100,8 @@ public final class StubIdp {
                 + confirmation + "</saml:Subject>"
                 + "<saml:Conditions NotBefore=\"" + iso(-5000) + "\"" + expiry + "><saml:AudienceRestriction><saml:Audience>"
                 + (o.audience == null ? REALM : o.audience) + "</saml:Audience></saml:AudienceRestriction></saml:Conditions>"
-                + "<saml:AttributeStatement><saml:Attribute Name=\"" + CLAIMS + "/nameidentifier\"><saml:AttributeValue>urn:uuid:alice</saml:AttributeValue></saml:Attribute>"
-                + "<saml:Attribute Name=\"" + CLAIMS + "/emailaddress\" FriendlyName=\"mail\"><saml:AttributeValue>alice@example.com</saml:AttributeValue></saml:Attribute>"
+                + "<saml:AttributeStatement><saml:Attribute Name=\"" + CLAIMS + "/nameidentifier\"><saml:AttributeValue>" + (o.person == null ? "urn:uuid:alice" : o.person) + "</saml:AttributeValue></saml:Attribute>"
+                + "<saml:Attribute Name=\"" + CLAIMS + "/emailaddress\" FriendlyName=\"mail\"><saml:AttributeValue>" + (o.email == null ? "alice@example.com" : o.email) + "</saml:AttributeValue></saml:Attribute>"
                 + "<saml:Attribute Name=\"http://schemas.microsoft.com/ws/2008/06/identity/claims/role\"><saml:AttributeValue>staff</saml:AttributeValue><saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>"
                 + (o.extraAttributes == null ? "" : o.extraAttributes) + "</saml:AttributeStatement>"
                 + "<saml:AuthnStatement AuthnInstant=\"" + iso(-1000) + "\" SessionIndex=\"" + (o.sessionIndex == null ? "_session1" : o.sessionIndex) + "\">"
@@ -236,6 +236,10 @@ public final class StubIdp {
         public int notOnOrAfterMs = 300_000;
         public String issuer;
         public String nameId;
+        /** The nameidentifier attribute (the person). Default urn:uuid:alice. */
+        public String person;
+        /** The emailaddress attribute. Default alice@example.com. */
+        public String email;
         public String sessionIndex;
         public String extraAttributes = "";
         public boolean bareConfirmation;
