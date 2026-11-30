@@ -13,6 +13,7 @@ import com.iyasec.wsfed.WsFedError;
 import com.iyasec.wsfed.WsFedLogin;
 import com.iyasec.wsfed.pep.EmbeddedPep;
 import com.iyasec.wsfed.ssf.Events;
+import com.iyasec.wsfed.ssf.SessionIndex;
 import com.iyasec.wsfed.ssf.SignalsReceiver;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -29,6 +30,8 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import javax.crypto.Mac;
@@ -42,6 +45,8 @@ import javax.crypto.spec.SecretKeySpec;
  * is not an explicit public URL.
  */
 public final class Demo {
+    /** How long a sign-in request's wsfed_pending cookie lives. */
+    private static final int PENDING_SECONDS = 600;
     private static final byte[] GIF = Base64.getDecoder().decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
 
     public static final class Result {
@@ -56,12 +61,19 @@ public final class Demo {
         }
     }
 
+    /**
+     * One application object for every request thread and the Shared Signals
+     * poll thread. Its sessions map is concurrent and its receiver fields are
+     * volatile, so one App may serve many browsers at once.
+     */
     public static final class App {
         private final RelyingParty rp;
-        public SignalsReceiver receiver;
-        public String receiverState = "not configured";
-        public final Map<String, WsFedLogin> sessions = new LinkedHashMap<>();
+        public volatile SignalsReceiver receiver;
+        public volatile String receiverState = "not configured";
+        public final Map<String, WsFedLogin> sessions = new ConcurrentHashMap<>();
         private final List<Map<String, String>> events = new CopyOnWriteArrayList<>();
+        /** Sign-in requests already answered by a session, until their pending cookie expires. */
+        private final Map<String, Long> spent = new ConcurrentHashMap<>();
         private final byte[] secret = new byte[32];
         private final String replyPath;
         private final String secure;
@@ -97,28 +109,39 @@ public final class Demo {
                 RelyingParty.LoginRequest request = rp.login(options);
                 return new Result(302, List.of(
                         new String[] {"location", request.url},
-                        new String[] {"set-cookie", pending(sign(request.id), 600)}), new byte[0]);
+                        new String[] {"set-cookie", pending(sign(request.id), PENDING_SECONDS)}), new byte[0]);
             }
             if (path.equals(replyPath) && rp.isSignOutCleanup(Map.of("method", method, "url", target))) {
-                if (sid != null) {
-                    sessions.remove(sid);
-                    if (receiver != null) receiver.untrack(sid);
-                }
+                if (sid != null) end(sid);
                 return new Result(200, List.of(
                         new String[] {"content-type", "image/gif"},
                         new String[] {"set-cookie", "sid=; Path=/; HttpOnly; Max-Age=0" + secure}), GIF);
             }
             if (path.equals(replyPath) && "POST".equals(method)) {
                 try {
+                    String requestId = unsign(cookies.get("wsfed_pending"));
                     WsFedLogin who = rp.handleReply(Map.of(
                             "method", "POST",
                             "url", target,
-                            "body", new String(body == null ? new byte[0] : body, StandardCharsets.UTF_8)), unsign(cookies.get("wsfed_pending")));
-                    String sessionId = Base64.getUrlEncoder().withoutPadding().encodeToString(random(24));
-                    sessions.put(sessionId, who);
-                    if (receiver != null) receiver.track(sessionId, who);
+                            "body", new String(body == null ? new byte[0] : body, StandardCharsets.UTF_8)), requestId);
                     String relay = who.relayState;
                     String next = relay != null && relay.startsWith("/") && !relay.startsWith("//") ? relay : "/";
+                    // One session per sign-in request. When two replies to the
+                    // same request finish at once (the identity provider posted
+                    // twice), the first to spend the request makes the session
+                    // and the other makes none: the browser keeps one session,
+                    // and no second session is left tracked behind a cookie the
+                    // browser no longer holds.
+                    if (requestId != null && !spend(requestId)) {
+                        return new Result(303, headers(new String[] {"location", next}), new byte[0]);
+                    }
+                    String sessionId = Base64.getUrlEncoder().withoutPadding().encodeToString(random(24));
+                    sessions.put(sessionId, who);
+                    SignalsReceiver current = receiver;
+                    if (current != null) current.track(sessionId, who);
+                    // The new sid cookie replaces the browser's previous one
+                    // ("Sign in with another account"), so that session ends too.
+                    if (sid != null && !sid.equals(sessionId)) end(sid);
                     return new Result(303, List.of(
                             new String[] {"location", next},
                             new String[] {"set-cookie", pending("", 0)},
@@ -129,10 +152,7 @@ public final class Demo {
                 }
             }
             if ("/logout".equals(path) && "POST".equals(method)) {
-                if (sid != null) {
-                    sessions.remove(sid);
-                    if (receiver != null) receiver.untrack(sid);
-                }
+                if (sid != null) end(sid);
                 URI reply = URI.create(rp.config.replyUrl);
                 String origin = reply.getScheme() + "://" + reply.getRawAuthority() + "/";
                 return new Result(303, List.of(
@@ -176,6 +196,23 @@ public final class Demo {
             return text(404, "text/plain", "Not found");
         }
 
+        /** Ends one local session: forgotten here and untracked by the receiver. */
+        private void end(String localId) {
+            sessions.remove(localId);
+            SignalsReceiver current = receiver;
+            if (current != null) current.untrack(localId);
+        }
+
+        /**
+         * Marks a sign-in request as answered. True for the first caller only.
+         * An entry is kept as long as the request's wsfed_pending cookie lives.
+         */
+        private boolean spend(String requestId) {
+            long now = System.currentTimeMillis();
+            if (spent.size() > 1000) spent.values().removeIf(until -> until <= now);
+            return spent.putIfAbsent(requestId, now + PENDING_SECONDS * 1000L) == null;
+        }
+
         private Result liveStatus(String sid) {
             WsFedLogin who = sid == null ? null : sessions.get(sid);
             String subject = who == null ? null : displayName(who);
@@ -201,7 +238,8 @@ public final class Demo {
 
         /** Stops the receiver and the embedded PEP. Safe when either was never started. */
         public void stop() {
-            if (receiver != null) receiver.stop();
+            SignalsReceiver current = receiver;
+            if (current != null) current.stop();
             if (rp.pep() != null) rp.pep().stop();
         }
 
@@ -213,13 +251,32 @@ public final class Demo {
             // iya-sts main sets the WS-Federation assertion's SessionIndex to the
             // assertion id. The CAEP session-revoked subject names the sign-on
             // session instead, so the index finds nobody and the end callback is
-            // not asked to drop this login. This demo has that one session.
+            // not asked to drop this login. The subject's user still names the
+            // person (iss_sub) or the email, so this demo ends the sessions of
+            // that person only. Every other signed-in person stays signed in.
             if (event == null || !Events.EVENT.get("session_revoked").equals(event.type)) return;
             if (event.sessions != null && !event.sessions.isEmpty()) return;
-            for (String localId : new ArrayList<>(sessions.keySet())) {
+            for (String localId : sessionsOf(event.subject)) {
                 sessions.remove(localId);
-                if (receiver != null) receiver.untrack(localId);
+                SignalsReceiver current = receiver;
+                if (current != null) current.untrack(localId);
             }
+        }
+
+        /** The local sessions whose person or email is the event subject's. None for a subject naming neither. */
+        private List<String> sessionsOf(Map<String, String> subject) {
+            List<String> out = new ArrayList<>();
+            if (subject == null) return out;
+            String person = subject.get("person");
+            String email = subject.get("email");
+            if ((person == null || person.isEmpty()) && (email == null || email.isEmpty())) return out;
+            for (Map.Entry<String, WsFedLogin> entry : sessions.entrySet()) {
+                SessionIndex.Session who = SessionIndex.trackedFrom(entry.getKey(), entry.getValue(), null, null);
+                boolean samePerson = person != null && !person.isEmpty() && person.equals(who.person);
+                boolean sameEmail = email != null && !email.isEmpty() && who.email != null && email.equalsIgnoreCase(who.email);
+                if (samePerson || sameEmail) out.add(entry.getKey());
+            }
+            return out;
         }
 
         /**
@@ -229,7 +286,8 @@ public final class Demo {
         private Result enforce(String sid, Access access) {
             WsFedLogin who = sid == null ? null : sessions.get(sid);
             if (who == null) return text(401, "text/html; charset=utf-8", shell("<h1>Sign in</h1><p>Sign in to continue.</p>", null));
-            Decision decision = receiver == null ? rp.decide(who, access) : rp.decideSession(receiver, sid, who, access);
+            SignalsReceiver current = receiver;
+            Decision decision = current == null ? rp.decide(who, access) : rp.decideSession(current, sid, who, access);
             return text(decision.httpStatus(), "text/html; charset=utf-8", shell(decisionPage(access, decision), who));
         }
 
@@ -405,8 +463,61 @@ public final class Demo {
         Path configPath = configOf(argv);
         boolean explicit = given;
         String published = publicUrl;
-        App[] holder = new App[1];
-        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
+        AppHolder holder = new AppHolder(() -> load(configPath, port, published, explicit));
+        // The App is built once, here, before the server listens. When the
+        // identity provider is not reachable yet, /healthz still answers and
+        // the first request after it is retries the build, once for all threads.
+        try {
+            holder.get();
+        } catch (Exception err) {
+            Caught.error(err);
+            System.out.println("wsfed-caep demo: not ready yet: " + err.getMessage());
+        }
+        HttpServer server = listen(new InetSocketAddress("0.0.0.0", port), holder);
+        server.start();
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            App app = holder.current();
+            if (app != null) app.stop();
+        }));
+        System.out.println("wsfed-caep demo on port " + port);
+    }
+
+    /**
+     * Holds the one App. {@link #get()} builds it at most once at a time: a
+     * thread that finds it built reads the volatile field, and threads that
+     * find it missing build it under one lock, so concurrent first requests
+     * never build two Apps (two receivers, two streams). A failed build is
+     * not kept, and the next call tries again.
+     */
+    static final class AppHolder {
+        private final Callable<App> loader;
+        private volatile App app;
+
+        AppHolder(Callable<App> loader) {
+            this.loader = loader;
+        }
+
+        App get() throws Exception {
+            App built = app;
+            if (built != null) return built;
+            synchronized (this) {
+                if (app == null) app = loader.call();
+                return app;
+            }
+        }
+
+        App current() {
+            return app;
+        }
+    }
+
+    /**
+     * The demo's HTTP server, not yet started: every path but /healthz goes
+     * to the held App. Requests run on a cached thread pool, so browsers are
+     * served concurrently.
+     */
+    static HttpServer listen(InetSocketAddress address, AppHolder holder) throws java.io.IOException {
+        HttpServer server = HttpServer.create(address, 0);
         server.setExecutor(Executors.newCachedThreadPool());
         server.createContext("/", exchange -> {
             String path = exchange.getRequestURI().getPath();
@@ -414,8 +525,9 @@ public final class Demo {
                 write(exchange, 200, headers(new String[] {"content-type", "text/plain"}), "ok".getBytes(StandardCharsets.UTF_8));
                 return;
             }
+            App app;
             try {
-                if (holder[0] == null) holder[0] = load(configPath, port, published, explicit);
+                app = holder.get();
             } catch (Exception err) {
                 Caught.error(err);
                 write(exchange, 503, headers(new String[] {"content-type", "text/plain"}), ("not ready: " + err.getMessage() + "\n").getBytes(StandardCharsets.UTF_8));
@@ -426,14 +538,10 @@ public final class Demo {
             exchange.getRequestHeaders().forEach((name, values) -> headers.put(name.toLowerCase(), values.isEmpty() ? "" : values.get(0)));
             String target = exchange.getRequestURI().getRawPath();
             if (exchange.getRequestURI().getRawQuery() != null) target += "?" + exchange.getRequestURI().getRawQuery();
-            Result result = holder[0].handle(exchange.getRequestMethod(), target, headers, body);
+            Result result = app.handle(exchange.getRequestMethod(), target, headers, body);
             write(exchange, result.status, result.headers, result.body);
         });
-        server.start();
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            if (holder[0] != null) holder[0].stop();
-        }));
-        System.out.println("wsfed-caep demo on port " + port);
+        return server;
     }
 
     static App load(Path configPath, int port, String publicUrl, boolean given) throws Exception {

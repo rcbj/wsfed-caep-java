@@ -202,7 +202,7 @@ class SsfTest {
         return options;
     }
 
-    private static Map<String, Object> complex(String iss, String sub, String session) {
+    static Map<String, Object> complex(String iss, String sub, String session) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("format", "complex");
         out.put("user", Map.of("format", "iss_sub", "iss", iss, "sub", sub));
@@ -210,7 +210,7 @@ class SsfTest {
         return out;
     }
 
-    private static WsFedLogin login(String person, String sessionIndex) {
+    static WsFedLogin login(String person, String sessionIndex) {
         WsFedLogin who = new WsFedLogin();
         who.nameId = person;
         who.issuer = "x";
@@ -223,14 +223,14 @@ class SsfTest {
         return who;
     }
 
-    private static final class Quiet implements SignalsReceiver.Log {
+    static final class Quiet implements SignalsReceiver.Log {
         private final List<String> errors = new ArrayList<>();
         @Override public void info(String message) {}
         @Override public void warn(String message) {}
         @Override public void error(String message) { errors.add(message); }
     }
 
-    private static final class Stub implements AutoCloseable {
+    static final class Stub implements AutoCloseable {
         private final HttpServer server;
         final String url;
         final Map<String, String> queue = new LinkedHashMap<>();
@@ -239,27 +239,43 @@ class SsfTest {
         final AtomicInteger created = new AtomicInteger();
         final List<Map<String, Object>> streams = new ArrayList<>();
         final boolean poll;
+        /** Advertise add_subject_endpoint and remove_subject_endpoint. */
+        final boolean subjects;
+        /** Each subject's last Add (true) or Remove (false), in the order the stub handled them. */
+        final Map<String, Boolean> subscribed = new LinkedHashMap<>();
+        final AtomicInteger polls = new AtomicInteger();
         private final Object lock = new Object();
 
-        private Stub(HttpServer server, boolean poll) {
+        private Stub(HttpServer server, boolean poll, boolean subjects) {
             this.server = server;
             this.poll = poll;
+            this.subjects = subjects;
             this.url = "http://127.0.0.1:" + server.getAddress().getPort();
         }
 
         static Stub start() throws Exception {
-            return open(true);
+            return open(true, false);
         }
 
         static Stub startWithoutPoll() throws Exception {
-            return open(false);
+            return open(false, false);
         }
 
-        private static Stub open(boolean poll) throws Exception {
+        static Stub startWithSubjects() throws Exception {
+            return open(true, true);
+        }
+
+        boolean subscribed(String sub) {
+            synchronized (lock) {
+                return Boolean.TRUE.equals(subscribed.get(sub));
+            }
+        }
+
+        private static Stub open(boolean poll, boolean subjects) throws Exception {
             HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.setExecutor(Executors.newCachedThreadPool());
             Stub[] box = new Stub[1];
-            box[0] = new Stub(server, poll);
+            box[0] = new Stub(server, poll, subjects);
             server.createContext("/", exchange -> {
                 byte[] raw = exchange.getRequestBody().readAllBytes();
                 String text = new String(raw, StandardCharsets.UTF_8);
@@ -275,7 +291,16 @@ class SsfTest {
                         config.put("configuration_endpoint", box[0].url + "/ssf/stream");
                         config.put("verification_endpoint", box[0].url + "/ssf/verify");
                         config.put("delivery_methods_supported", poll ? List.of("urn:ietf:rfc:8936") : List.of("urn:ietf:rfc:8935"));
+                        if (subjects) {
+                            config.put("add_subject_endpoint", box[0].url + "/ssf/subjects/add");
+                            config.put("remove_subject_endpoint", box[0].url + "/ssf/subjects/remove");
+                        }
                         body = config;
+                    } else if (path.startsWith("/ssf/subjects/") && "POST".equals(method)) {
+                        Map<String, Object> subject = Json.object(Json.object(Json.parse(text)).get("subject"));
+                        Object key = subject.get("sub") != null ? subject.get("sub") : subject.get("email");
+                        box[0].subscribed.put(String.valueOf(key), path.endsWith("/add"));
+                        body = Map.of();
                     } else if ("/jwks".equals(path)) {
                         body = Map.of("keys", List.of(JWK));
                     } else if ("/ssf/stream".equals(path) && "GET".equals(method)) {
@@ -295,6 +320,7 @@ class SsfTest {
                         status = 201;
                         body = stream;
                     } else if (path.startsWith("/ssf/poll/")) {
+                        box[0].polls.incrementAndGet();
                         Map<String, Object> posted = text.isBlank() ? Map.of() : Json.object(Json.parse(text));
                         Object ack = posted.get("ack");
                         if (ack instanceof List<?> list) {
@@ -353,7 +379,7 @@ class SsfTest {
         }
     }
 
-    private static String jws(Map<String, Object> payload, KeyPair key, Map<String, Object> header) {
+    static String jws(Map<String, Object> payload, KeyPair key, Map<String, Object> header) {
         Map<String, Object> head = header == null ? new LinkedHashMap<>(Map.of("alg", "RS256", "kid", "k1", "typ", "secevent+jwt")) : new LinkedHashMap<>(header);
         String h = b64(Json.stringify(head).getBytes(StandardCharsets.UTF_8));
         String p = b64(Json.stringify(payload).getBytes(StandardCharsets.UTF_8));

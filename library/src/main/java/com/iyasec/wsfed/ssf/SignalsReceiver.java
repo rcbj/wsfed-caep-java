@@ -16,6 +16,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -90,17 +92,26 @@ public final class SignalsReceiver {
     private volatile EventStream pepStream;
     private final SubjectsHealth health = new SubjectsHealth();
     private final Object healthLock = new Object();
-    private Map<String, Object> config;
-    private Map<String, Object> stream;
-    private List<Map<String, Object>> keys = List.of();
-    private long keysAt;
+    // Written by start() and read by request threads and the poll thread.
+    private volatile Map<String, Object> config;
+    private volatile Map<String, Object> stream;
+    private volatile List<Map<String, Object>> keys = List.of();
+    private volatile long keysAt;
     private volatile boolean running;
     private final List<String> ack = new ArrayList<>();
     private final Map<String, Object> errs = new LinkedHashMap<>();
-    private final Map<String, List<Consumer<SignalEvent>>> handlers = new LinkedHashMap<>();
+    private final Map<String, List<Consumer<SignalEvent>>> handlers = new ConcurrentHashMap<>();
     private final Object pollLock = new Object();
     private Flight inflight;
-    private Thread thread;
+    /** start() and stop() hold it, so two starts make one stream and one poll thread. */
+    private final Object lifecycle = new Object();
+    /**
+     * Held across a session's index change and the Add or Remove Subject call
+     * it decides, so a sign-in and a sign-out of the same person cannot
+     * reorder: the transmitter's subject list ends as the index does.
+     */
+    private final Object subjectsLock = new Object();
+    private volatile Thread thread;
 
     public SignalsReceiver(String transmitter, OnEndSessions onEnd) {
         this(transmitter, onEnd, null);
@@ -129,7 +140,7 @@ public final class SignalsReceiver {
                 final Pep policyPep = given;
                 kept = policyPep;
                 if (!requested.contains(Pep.POLICIES_CHANGED_EVENT)) requested.add(Pep.POLICIES_CHANGED_EVENT);
-                handlers.computeIfAbsent(Pep.POLICIES_CHANGED_EVENT, key -> new ArrayList<>()).add(event -> {
+                handlers.computeIfAbsent(Pep.POLICIES_CHANGED_EVENT, key -> new CopyOnWriteArrayList<>()).add(event -> {
                     try {
                         policyPep.onPolicyEvent(EmbeddedPep.toJson(event.payload));
                     } catch (RuntimeException err) {
@@ -184,8 +195,10 @@ public final class SignalsReceiver {
      */
     public void track(String localId, WsFedLogin login) {
         SessionIndex.Session session = SessionIndex.trackedFrom(localId, login, subjectAttribute, null);
-        index.add(session);
-        subjectCall(true, session);
+        synchronized (subjectsLock) {
+            index.add(session);
+            subjectCall(true, session);
+        }
     }
 
     /** Stops tracking a local session and removes the subject when it was the last one. */
@@ -194,11 +207,17 @@ public final class SignalsReceiver {
     }
 
     public SignalsReceiver on(String eventType, Consumer<SignalEvent> handler) {
-        handlers.computeIfAbsent(eventType, key -> new ArrayList<>()).add(handler);
+        handlers.computeIfAbsent(eventType, key -> new CopyOnWriteArrayList<>()).add(handler);
         return this;
     }
 
     public void start() {
+        synchronized (lifecycle) {
+            startLocked();
+        }
+    }
+
+    private void startLocked() {
         if (running) return;
         config = discover();
         jwks(true);
@@ -226,15 +245,20 @@ public final class SignalsReceiver {
             subject.put("id", pep.config().application);
             sendSubject(true, subject);
         }
-        thread = new Thread(this::loop, "ssf-poll");
-        thread.setDaemon(true);
-        thread.start();
+        Thread poller = new Thread(this::loop, "ssf-poll");
+        poller.setDaemon(true);
+        thread = poller;
+        poller.start();
     }
 
     public void stop() {
-        running = false;
+        Thread current;
+        synchronized (lifecycle) {
+            running = false;
+            current = thread;
+            thread = null;
+        }
         reportPepStream(EventStream.DOWN);
-        Thread current = thread;
         if (current != null && current != Thread.currentThread()) {
             current.interrupt();
             try {
@@ -243,7 +267,6 @@ public final class SignalsReceiver {
                 Caught.error(err);
                 Thread.currentThread().interrupt();
             }
-            thread = null;
         }
     }
 
@@ -456,7 +479,8 @@ public final class SignalsReceiver {
 
     @SuppressWarnings("unchecked")
     private List<Map<String, Object>> jwks(boolean force) {
-        if (!force && !keys.isEmpty() && System.currentTimeMillis() - keysAt < 3_600_000) return keys;
+        List<Map<String, Object>> current = keys;
+        if (!force && !current.isEmpty() && System.currentTimeMillis() - keysAt < 3_600_000) return current;
         Answer response = call("GET", String.valueOf(config.get("jwks_uri")), null);
         Object raw = response.json instanceof Map<?, ?> map ? map.get("keys") : null;
         if (response.status != 200 || !(raw instanceof List<?> list)) {
@@ -464,9 +488,10 @@ public final class SignalsReceiver {
         }
         List<Map<String, Object>> parsed = new ArrayList<>();
         for (Object item : list) if (item instanceof Map<?, ?>) parsed.add(Json.object(item));
-        keys = parsed;
+        List<Map<String, Object>> fresh = List.copyOf(parsed);
+        keys = fresh;
         keysAt = System.currentTimeMillis();
-        return keys;
+        return fresh;
     }
 
     @SuppressWarnings("unchecked")
@@ -557,13 +582,15 @@ public final class SignalsReceiver {
     }
 
     private void forget(String localId) {
-        SessionIndex.Session session = index.take(localId);
-        if (session == null) return;
-        List<String> others;
-        if (session.person != null && !session.person.isEmpty()) others = index.byPerson(session.person);
-        else if (session.email != null && !session.email.isEmpty()) others = index.byEmail(session.email);
-        else others = List.of();
-        if (others.isEmpty()) subjectCall(false, session);
+        synchronized (subjectsLock) {
+            SessionIndex.Session session = index.take(localId);
+            if (session == null) return;
+            List<String> others;
+            if (session.person != null && !session.person.isEmpty()) others = index.byPerson(session.person);
+            else if (session.email != null && !session.email.isEmpty()) others = index.byEmail(session.email);
+            else others = List.of();
+            if (others.isEmpty()) subjectCall(false, session);
+        }
     }
 
     /** Add Subject or Remove Subject for a tracked person. Never retried, never an error to the caller. */
