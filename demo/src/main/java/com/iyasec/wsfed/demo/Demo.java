@@ -150,7 +150,13 @@ public final class Demo {
                     return enforce(sid, Access.of(action, "order", id));
                 }
             }
-            if ("/pep-status".equals(path) && "GET".equals(method)) return pepStatus();
+            if ("/pep-status".equals(path) && "GET".equals(method)) {
+                // For a signed-in browser only, like the page that shows it.
+                // Nothing in it is secret: counts, times, tokens naming policy
+                // versions, and the PEP key's public thumbprint.
+                if (sid == null || sessions.get(sid) == null) return text(401, "text/plain; charset=utf-8", "sign in first");
+                return pepStatus();
+            }
             if ("/".equals(path) && "GET".equals(method)) {
                 WsFedLogin who = sid == null ? null : sessions.get(sid);
                 String page = who == null
@@ -446,13 +452,16 @@ public final class Demo {
             app.receiverState = "not configured (no ssf block in the configuration file)";
         } else if (rp.config.ssfTlsClient() == null) {
             app.receiverState = "not running: no TLS client identity (ssf.clientCertificate and ssf.clientKey, or the relying party's key pair)";
-        } else if (map.containsKey("addSubjects") && !(map.get("addSubjects") instanceof Boolean)) {
-            throw new WsFedError("config", "ssf.addSubjects must be true or false");
+        } else if (map.containsKey("addSubjects") && map.get("addSubjects") != null && !(map.get("addSubjects") instanceof Boolean)) {
+            // A receiver the configuration cannot start is reported, and the
+            // demo keeps serving without it.
+            app.receiverState = "not running: ssf.addSubjects must be true or false";
+            System.out.println("ssf: not started: ssf.addSubjects must be true or false");
         } else {
             SignalsReceiver.Options options = new SignalsReceiver.Options();
             Object interval = map.get("pollIntervalMs");
             options.pollIntervalMs = interval instanceof Number number ? number.intValue() : 5000;
-            options.addSubjects = !map.containsKey("addSubjects") || Boolean.TRUE.equals(map.get("addSubjects"));
+            options.addSubjects = map.get("addSubjects") == null || Boolean.TRUE.equals(map.get("addSubjects"));
             options.pep = rp.pep();
             try {
                 options.tls = clientTls(rp);
@@ -461,9 +470,17 @@ public final class Demo {
                 app.receiverState = "not running: " + err.getMessage();
                 return app;
             }
-            SignalsReceiver receiver = new SignalsReceiver(String.valueOf(map.get("transmitter")), (ids, event) -> {
-                for (String id : ids) app.sessions.remove(id);
-            }, options);
+            SignalsReceiver receiver;
+            try {
+                receiver = new SignalsReceiver(String.valueOf(map.get("transmitter")), (ids, event) -> {
+                    for (String id : ids) app.sessions.remove(id);
+                }, options);
+            } catch (Exception err) {
+                Caught.error(err);
+                app.receiverState = "not running: " + err.getMessage();
+                System.out.println("ssf: not started: " + err.getMessage());
+                return app;
+            }
             receiver.on("*", app::remember);
             app.receiver = receiver;
             try {

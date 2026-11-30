@@ -211,7 +211,7 @@ The receiver keeps the PEP's view of the stream current: `requested` (or `exclud
 
 ## Operate it
 
-- **Health.** `pep.status()` reports whether the PEP is registered and running, whether it holds a policy (and which sync token), its decision counters and its current problems. It holds no secret, so it's safe on a health page. The demo's `GET /live-status` includes that map under `pep`, and `GET /pep-status` returns it alone.
+- **Health.** `pep.status()` reports whether the PEP is registered and running, whether it holds a policy (and which sync token), its decision counters and its current problems. It holds no secret, so it's safe on a health page. The demo's `GET /live-status` includes that map under `pep`, and `GET /pep-status` returns it alone, to a signed-in browser (401 otherwise).
 - **In the console.** The PEP appears under **Protocols → XACML → Remote PEPs** with its kind (`embedded`), application, mode, protocol version and whether its stream carries policy-change events. The application's page lists the PEPs bound to it.
 - **Rotating the key.** Generate a new key, certify it with `issue-pep-credential` (add `revokePrevious: true` to retire the old one), and replace the file. The tokens bound to the old key are dropped once the PEP reads the new file.
 - **Audit.** In `local` mode each decision becomes an audit row in iya-sts (`authzen.remote.decision`). In `central` mode iya-sts records its own.
@@ -274,7 +274,7 @@ The PEP's credential is the same in both modes: the certified key and the `remot
 
 The demo protects `/orders/{id}` and `/attribute-protected` when `demo/wsfed.json` has a `pep` section. No sign-in is 401, with the heading Sign in, and the PEP is not asked. Otherwise the response status is `decision.httpStatus()`: 200 on a Permit, and 403 on a Deny and on Unavailable. A GET of an order is `read` and any other method is `write`. A Permit on an order uses the heading Order plus the id. A Permit on `/attribute-protected` uses Allowed. A Deny uses Not allowed and, on the attribute page, the words "The PEP denied it". Unavailable uses No decision and the words "could not decide". `GET /attribute-protected` is always `Access.of("read", "attribute-protected", "attr1")`: the demo application's policy permits it when the person's directory attribute `attr1` is `abc123`, which the PEP asks iya-sts's PIP for (it is not in the assertion). With a receiver running, both pages use `decideSession`, so a session an event ended is a Deny.
 
-The signed-in home page links Home, Order 42 and Attribute-protected. The signed-in name is a username claim, else upn, else name, else preferred_username, else the NameID. The user menu is the only Sign out, and Sign in with another account is `/login?prompt=login` (`wfresh=0`). `GET /live-status` carries `pep.status()` under `pep` (`mode` as `local` or `central`). `GET /pep-status` is that status as JSON and holds no secret.
+The signed-in home page links Home, Order 42 and Attribute-protected. The signed-in name is a username claim, else upn, else name, else preferred_username, else the NameID. The user menu is the only Sign out, and Sign in with another account is `/login?prompt=login` (`wfresh=0`). `GET /live-status` carries `pep.status()` under `pep` (`mode` as `local` or `central`). `GET /pep-status` is that status as JSON and holds no secret; it answers 401 `sign in first` when nobody is signed in.
 
 The install script sets the demo up with its PEP in one command, after registering the relying party:
 
