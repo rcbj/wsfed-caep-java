@@ -86,6 +86,23 @@ class HttpDemoTest {
     }
 
     @Test
+    void pepStatusIsForASignedInBrowserOnly() throws Exception {
+        HttpURLConnection signedOut = open("GET", "/pep-status", null, null);
+        assertEquals(401, signedOut.getResponseCode());
+        assertEquals("sign in first", errorBody(signedOut));
+        HttpURLConnection login = open("GET", "/login", null, null);
+        Map<String, String> params = query(URI.create(login.getHeaderField("Location")).getRawQuery());
+        String pending = cookie(login, "wsfed_pending");
+        String form = "wa=wsignin1.0&wresult=" + URLEncoder.encode(StubIdp.wresult(), StandardCharsets.UTF_8)
+                + "&wctx=" + URLEncoder.encode(params.get("wctx"), StandardCharsets.UTF_8);
+        String sid = cookie(open("POST", "/wsfed", form, "wsfed_pending=" + pending), "sid");
+        HttpURLConnection signedIn = open("GET", "/pep-status", null, "sid=" + sid);
+        assertEquals(200, signedIn.getResponseCode());
+        assertTrue(body(signedIn).contains("\"configured\":false"));
+        assertEquals(401, open("GET", "/pep-status", null, "sid=forged.value").getResponseCode());
+    }
+
+    @Test
     void signInCleanupAndLogout() throws Exception {
         HttpURLConnection health = open("GET", "/healthz", null, null);
         assertEquals(200, health.getResponseCode());
