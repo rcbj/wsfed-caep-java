@@ -35,6 +35,19 @@ public final class X509Material {
     }
 
     public static X509Material createSelfSignedKeyPair(String commonName, int days, int bits) {
+        return createNamedKeyPair(commonName, "", "", days, bits);
+    }
+
+    /**
+     * A new RSA key and a self-signed certificate named {@code OU=<unit>,
+     * CN=<commonName>} (each cut at 64 characters, RFC 5280's upper bounds;
+     * no OU when {@code unit} is empty) and, with a {@code uri}, a
+     * subjectAltName carrying it.
+     */
+    public static X509Material createNamedKeyPair(String commonName, String unit, String uri, int days, int bits) {
+        String cn = clip(commonName == null ? "" : commonName);
+        String ou = clip(unit == null ? "" : unit);
+        String san = uri == null ? "" : uri;
         try {
             KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
             generator.initialize(bits);
@@ -51,16 +64,18 @@ public final class X509Material {
                     seq(oid("2.5.29.14"), tlv(0x04, tlv(0x04, keyId))),
                     seq(oid("2.5.29.35"), tlv(0x04, seq(tlv(0x80, keyId)))),
                     seq(oid("2.5.29.19"), tlv(0x01, new byte[] {(byte) 0xff}), tlv(0x04, seq())),
-                    seq(oid("2.5.29.15"), tlv(0x01, new byte[] {(byte) 0xff}), tlv(0x04, tlv(0x03, new byte[] {0x05, (byte) 0xa0})))
+                    seq(oid("2.5.29.15"), tlv(0x01, new byte[] {(byte) 0xff}), tlv(0x04, tlv(0x03, new byte[] {0x05, (byte) 0xa0}))),
+                    // subjectAltName: one uniformResourceIdentifier ([6] IA5String).
+                    san.isEmpty() ? new byte[0] : seq(oid("2.5.29.17"), tlv(0x04, seq(tlv(0x86, ascii(san)))))
             ));
             byte[] sha256Rsa = seq(oid("1.2.840.113549.1.1.11"), new byte[] {0x05, 0x00});
             byte[] tbs = seq(
                     tlv(0xa0, tlv(0x02, new byte[] {0x02})),
                     tlv(0x02, serial),
                     sha256Rsa,
-                    name(commonName),
+                    name(cn, ou),
                     seq(time(notBefore), time(notAfter)),
-                    name(commonName),
+                    name(cn, ou),
                     spki,
                     extensions
             );
@@ -100,8 +115,22 @@ public final class X509Material {
         return new int[] {at + 2 + n, at + 2 + n + len};
     }
 
-    private static byte[] name(String cn) {
-        return seq(set(seq(oid("2.5.4.3"), tlv(0x0c, cn.getBytes(StandardCharsets.UTF_8)))));
+    /** A Name of one or two RDNs: {@code OU=<unit>} (when given) then {@code CN=<cn>}. */
+    private static byte[] name(String cn, String unit) {
+        byte[] common = set(seq(oid("2.5.4.3"), tlv(0x0c, cn.getBytes(StandardCharsets.UTF_8))));
+        if (unit.isEmpty()) return seq(common);
+        return seq(set(seq(oid("2.5.4.11"), tlv(0x0c, unit.getBytes(StandardCharsets.UTF_8)))), common);
+    }
+
+    private static String clip(String text) {
+        return text.codePointCount(0, text.length()) <= 64 ? text : text.substring(0, text.offsetByCodePoints(0, 64));
+    }
+
+    private static byte[] ascii(String uri) {
+        for (int i = 0; i < uri.length(); i++) {
+            if (uri.charAt(i) > 0x7f) throw new WsFedError("config", uri + " cannot be a subjectAltName URI: not ASCII");
+        }
+        return uri.getBytes(StandardCharsets.US_ASCII);
     }
 
     private static byte[] time(Instant moment) {

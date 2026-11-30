@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.List;
 import javax.security.auth.x500.X500Principal;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -47,7 +48,30 @@ class X509Test {
                 "certificate", "c.pem")));
         Cli.run(new String[] {"generate-keys", "--config", config.toString(), "--bits", "2048"}, text -> { });
         var cert = Config.certificate(Files.readString(tmp.resolve("c.pem")));
-        assertEquals("CN=wsfed-caep-nodejs relying party http://localhost:3000/", cert.getSubjectX500Principal().getName(X500Principal.RFC2253));
+        assertEquals("CN=wsfed-caep-java demo RP,OU=http://localhost:3000/", cert.getSubjectX500Principal().getName(X500Principal.RFC2253));
+        assertEquals(List.of(List.of(6, "http://localhost:3000/")), List.copyOf(cert.getSubjectAlternativeNames()));
+        // --realm names it; --cn replaces the common name.
+        Cli.run(new String[] {"generate-keys", "--config", config.toString(), "--bits", "2048", "--force",
+            "--realm", "https://rp.example/wsfed", "--cn", "my RP"}, text -> { });
+        var named = Config.certificate(Files.readString(tmp.resolve("c.pem")));
+        assertEquals("CN=my RP,OU=https://rp.example/wsfed", named.getSubjectX500Principal().getName(X500Principal.RFC2253));
+        assertEquals(List.of(List.of(6, "https://rp.example/wsfed")), List.copyOf(named.getSubjectAlternativeNames()));
+        // --public-url moves the configured realm's origin and keeps its path.
+        Cli.run(new String[] {"generate-keys", "--config", config.toString(), "--bits", "2048", "--force",
+            "--public-url", "https://demo.example:8443/"}, text -> { });
+        var moved = Config.certificate(Files.readString(tmp.resolve("c.pem")));
+        assertEquals("CN=wsfed-caep-java demo RP,OU=https://demo.example:8443/", moved.getSubjectX500Principal().getName(X500Principal.RFC2253));
+    }
+
+    @Test
+    void theRunningRealmMovesAsTheDemoMovesIt() {
+        assertEquals("https://pub.example/app/", Cli.runningRealm("http://localhost:3000/app/", "https://pub.example/", 0));
+        assertEquals("http://localhost:4000/app/", Cli.runningRealm("http://localhost:3000/app/", "", 4000));
+        assertEquals("https://rp.example/app/", Cli.runningRealm("https://rp.example/app/", null, 4000));
+        assertEquals("http://localhost:3000/", Cli.runningRealm("http://localhost:3000/", null, 0));
+        String longRealm = "https://rp.example/" + "x".repeat(80);
+        X509Material pair = X509Material.createNamedKeyPair("cn", longRealm, longRealm, 1, 2048);
+        assertEquals("CN=cn,OU=" + longRealm.substring(0, 64), pair.certificate.getSubjectX500Principal().getName(X500Principal.RFC2253));
     }
 
     private static void assertTrueEquals(byte[] left, byte[] right) {

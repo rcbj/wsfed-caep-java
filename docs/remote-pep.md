@@ -14,7 +14,7 @@ The PEP never permits by default. A decision is a Permit, a Deny or Unavailable,
 | | `central` | `local` |
 |---|---|---|
 | Who decides | iya-sts, per request (`POST /access/v1/evaluation`) | this process, with the PEP's own XACML engine |
-| How this library includes it | always; there is no feature flag | the same dependency |
+| How this library includes it | an optional Maven dependency the application adds | the same dependency |
 | Latency | one HTTPS round trip per decision | none after the first pull |
 | When iya-sts is down | every decision is Unavailable, and a Permit cache is emptied | decisions continue with the policies held |
 | Policy changes | at once | on the `pep-policies-changed` event, or the next poll |
@@ -127,9 +127,19 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 </dependency>
 ```
 
-`library/pom.xml` already declares that dependency. The library always includes the PEP: a missing `pep` section means the PEP is off, and a present section is used. There is no build flag that refuses the section.
+`com.iyasec:iya-pep` is an **optional** dependency of this library (`<optional>true</optional>` in `library/pom.xml`), as the Rust library's `pep` feature. The library builds and works without it. An application that configures a `pep` section adds it itself, as the demo module does:
 
-`iya-pep` is not on Maven Central yet. The Dockerfile `test` stage (`maven:3.9-eclipse-temurin-26`) and the `build` stage clone `https://github.com/rcbj/iya-pep-java.git` branch `develop` and install it with `mvn -B -DskipTests install` before this library's `mvn -B test` and before the demo is packaged. The clone is one attempt. This library stays on `develop` until `iya-pep` is published, because a merge to `main` publishes `wsfed-caep`. The bytecode this library compiles is 17. The image that runs the demo is `eclipse-temurin:25-jre`.
+```xml
+<dependency>
+  <groupId>com.iyasec</groupId>
+  <artifactId>iya-pep</artifactId>
+  <version>0.1.0</version>
+</dependency>
+```
+
+A missing `pep` section means the PEP is off. A present section without the package on the classpath is refused when the configuration is read, with `WsFedError` code `config`: `pep is configured, and this build has no embedded PEP: add the optional dependency com.iyasec:iya-pep to the application (docs/remote-pep.md)`. `PepSupport.available()` says whether it is there. `decide`, `decideSession` and `pep()` name the package's types, so call them only in an application that has it.
+
+`iya-pep` is not on Maven Central yet. The Dockerfile `test` stage (`maven:3.9-eclipse-temurin-26`) and the `build` stage fetch `https://github.com/rcbj/iya-pep-java.git` at a pinned commit (`d2bbf5ee73a93ec3b2aeb01219fc093fbb41c645`, in `Dockerfile`), never a branch, and install it with `mvn -B -DskipTests install` before this library's `mvn -B test` and before the demo is packaged, so the PEP tests always run. The fetch is one attempt. This library stays on `develop` until `iya-pep` is published, because a merge to `main` publishes `wsfed-caep`. The bytecode this library compiles is 17. The image that runs the demo is `eclipse-temurin:25-jre`.
 
 ## Configure
 
@@ -246,7 +256,7 @@ iya-pep logs and returns no token, key or proof.
 
 ### Install-time only
 
-The install script's management token comes from `sts-api-client`'s secret (`ADMIN_API_CLIENT_SECRET` or `STS_ADMIN_API_CLIENT_SECRET`, from the environment only, never stored or printed), with `admin:read admin:write`. Defining `attr1` alone uses a second token with `admin:read admin:security`, and only on a `--pep` run. The PEP never sees either.
+The install script's management token comes from `sts-api-client`'s secret (`ADMIN_API_CLIENT_SECRET` or `STS_ADMIN_API_CLIENT_SECRET`, from the environment only, never stored or printed), with `admin:read admin:write`. Defining `attr1` alone uses a second token with `admin:read admin:security`, on every run with a test user. The PEP never sees either.
 
 ### Trust material
 
@@ -282,9 +292,9 @@ The install script sets the demo up with its PEP in one command, after registeri
 ADMIN_API_CLIENT_SECRET=... python3 scripts/configure_iya_sts.py --idp https://localhost:8443 --pep central
 ```
 
-It does steps 2 to 6 above through the management API (a bare `--pep` is `local`): the service account `pep-wsfed-demo` (`--pep-name` to choose another) in `remote-peps`; a P-256 key made with your `openssl` in `demo/generated/pep-key.pem` (0600, never printed, kept out of the image by `.dockerignore`), certified with `issue-pep-credential` and bound to the demo's application; the catalogue row `subject.acr` → `urn:example:acr`; the application's **own** policy, enforced, which permits `read` on an `order` when the sign-in carried an `acr`, and `read` on `attribute-protected` when the person's directory attribute `attr1` is `abc123`, and denies everything else; `pep-policies-changed` in `ssfAllowedEvents` if the application restricts its events. It never touches the realm root. The application's display name stays `wsfed-caep-nodejs demo`. Finally it writes the `pep` section (`name`, `mode`, `assertionKey: file:generated/pep-key.pem`) into `demo/wsfed.json`, keeping everything else. `--dry-run` lists the calls and prints no key.
+It does steps 2 to 6 above through the management API (a bare `--pep` is `local`): the service account `pep-wsfed-demo` (`--pep-name` to choose another) in `remote-peps`; a P-256 key made with your `openssl` in `demo/generated/pep-key.pem` (0600, never printed, kept out of the image by `.dockerignore`), certified with `issue-pep-credential` and bound to the demo's application; the catalogue row `subject.acr` → `urn:example:acr`; the application's **own** policy, enforced, which permits `read` on an `order` when the sign-in carried an `acr`, and `read` on `attribute-protected` when the person's directory attribute `attr1` is `abc123`, and denies everything else; `pep-policies-changed` in `ssfAllowedEvents` if the application restricts its events. It never touches the realm root. The application's display name is `wsfed-caep-java demo`. Finally it writes the `pep` section (`name`, `mode`, `assertionKey: file:generated/pep-key.pem`) into `demo/wsfed.json`, keeping everything else. `--dry-run` lists the calls and prints no key.
 
-With `--pep` and a test user (the default, `wsfed-demo-user`), the script also gives that user `attr1=abc123`. Defining the realm's custom attribute `attr1` uses a second token carrying `admin:security`. A run without `--pep` does not call that path. If the definition is refused and the value cannot be set, the script says what to add on the console and carries on.
+With a test user (the default, `wsfed-demo-user`), with or without `--pep`, the script also gives that user `attr1=abc123`, as the Rust library's does. Defining the realm's custom attribute `attr1` uses a second token carrying `admin:security`. If the definition is refused and the value cannot be set, the script says what to add on the console and carries on.
 
 Run it again, for example with `--pep local` to switch modes: the account and the key are kept and the binding is set again. The application's policy is rewritten while its PolicyId is `urn:example:wsfeddemo-orders`; a policy under any other PolicyId is left as it is.
 

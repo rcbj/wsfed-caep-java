@@ -85,6 +85,22 @@ public final class EmbeddedPep {
     }
 
     /** Whether a receiver given this PEP asks for {@code pep-policies-changed}. */
+    /**
+     * {@link #build}, then the PEP's start: registration, and in local mode
+     * the first pull. An unreachable service is retried on the PEP's own
+     * thread.
+     */
+    public static Pep buildAndStart(Resolved config, String issuer) {
+        Pep pep = build(config, issuer);
+        if (pep == null) return null;
+        try {
+            pep.start();
+        } catch (PepException err) {
+            throw new WsFedError("config", err.detail(), err);
+        }
+        return pep;
+    }
+
     public static boolean wantsEvents(Pep pep) {
         PepConfig section = pep.config();
         return section.mode == Mode.LOCAL || section.permitCacheMs > 0;
