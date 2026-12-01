@@ -177,12 +177,20 @@ public final class Demo {
                 if (sid == null || sessions.get(sid) == null) return text(401, "text/plain; charset=utf-8", "sign in first");
                 return pepStatus();
             }
+            if ("/signals/verify".equals(path) && "POST".equals(method)) return verify(sid);
             if ("/".equals(path) && "GET".equals(method)) {
                 WsFedLogin who = sid == null ? null : sessions.get(sid);
-                String page = who == null
-                        ? "<p><a href=\"/login\">Sign in with WS-Federation</a></p>"
-                        : "<p>Signed in as <strong>" + esc(displayName(who)) + "</strong> by " + esc(who.issuer) + ".</p>";
-                return text(200, "text/html; charset=utf-8", shell("<h1>WS-Federation</h1>" + page, who));
+                if (who == null) {
+                    return text(200, "text/html; charset=utf-8", shell("<h1>WS-Federation</h1><p><a href=\"/login\">Sign in with WS-Federation</a></p>", null));
+                }
+                String asked = queryParam(target, "tab");
+                String tab = "events".equals(asked) || "pep".equals(asked) ? asked : "identity";
+                String identity = "<p>Signed in as <strong>" + esc(displayName(who)) + "</strong> by " + esc(who.issuer) + ".</p>";
+                String content = "events".equals(tab) ? eventsPanel(queryParam(target, "verify"))
+                        : "pep".equals(tab) ? policyPanel() : identity;
+                String page = "<h1>WS-Federation</h1>" + tabs(tab, events.size())
+                        + "<div role=\"tabpanel\" id=\"panel\" data-tab=\"" + tab + "\">" + content + "</div>";
+                return text(200, "text/html; charset=utf-8", shell(page, who));
             }
             if ("/styles.css".equals(path) && "GET".equals(method)) {
                 try {
@@ -289,6 +297,47 @@ public final class Demo {
             SignalsReceiver current = receiver;
             Decision decision = current == null ? rp.decide(who, access) : rp.decideSession(current, sid, who, access);
             return text(decision.httpStatus(), "text/html; charset=utf-8", shell(decisionPage(access, decision), who));
+        }
+
+        private Result verify(String sid) {
+            if (sid == null || sessions.get(sid) == null) {
+                return new Result(303, headers(new String[] {"location", "/"}, new String[] {"cache-control", "no-store"}), new byte[0]);
+            }
+            String outcome = "failed";
+            SignalsReceiver current = receiver;
+            if (current != null) {
+                try {
+                    current.verify(Base64.getUrlEncoder().withoutPadding().encodeToString(random(12)));
+                    outcome = "sent";
+                } catch (RuntimeException err) {
+                    Caught.error(err);
+                    System.out.println("ssf: verification request refused: " + err.getMessage());
+                }
+            }
+            return new Result(303, headers(
+                    new String[] {"location", "/?tab=events&verify=" + outcome},
+                    new String[] {"cache-control", "no-store"}), new byte[0]);
+        }
+
+        private String eventsPanel(String verify) {
+            StringBuilder items = new StringBuilder();
+            for (int i = events.size() - 1; i >= 0; i--) {
+                Map<String, String> event = events.get(i);
+                String type = event.get("type") == null ? "" : event.get("type");
+                String jti = event.get("jti") == null ? "" : event.get("jti");
+                items.append("<li class=\"log-item\"><p>").append(esc(type)).append("</p><p><small>jti ").append(esc(jti)).append("</small></p></li>");
+            }
+            String empty = items.length() == 0 ? "<p class=\"empty\">No CAEP or RISC event yet.</p>" : "";
+            return verifyNotice(verify)
+                    + "<p><small>Shared Signals: " + esc(receiverState) + "</small></p>"
+                    + "<form method=\"post\" action=\"/signals/verify\" class=\"inline\" id=\"verify-form\"><button type=\"submit\">Request verification event</button></form>"
+                    + "<ol class=\"log\" id=\"log\">" + items + "</ol>" + empty;
+        }
+
+        private String policyPanel() {
+            Map<String, Object> status = EmbeddedPep.statusMap(rp.pep());
+            if (status == null) return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+            return "<h2>Policy enforcement</h2><table class=\"facts\">" + pepRows(status) + "</table>";
         }
 
         private Result pepStatus() {
@@ -700,6 +749,52 @@ public final class Demo {
             if (!name.isEmpty() && !value.isEmpty()) out.put(name, value);
         }
         return out;
+    }
+
+    private static final List<String> PEP_KEYS = List.of(
+            "name", "mode", "application", "registered", "running", "holdsPolicy",
+            "policyCount", "syncToken", "eventStream", "eventsReceived",
+            "decisions", "allowed", "refused", "denied", "unavailable", "lastError", "error");
+
+    static String tabs(String active, int count) {
+        String shown = count <= 0 ? "" : String.valueOf(count);
+        return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">"
+                + tab("identity", "Identity", active)
+                + tab("events", "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>", active)
+                + tab("pep", "Policy enforcement", active)
+                + "</nav>";
+    }
+
+    private static String tab(String name, String label, String active) {
+        boolean on = name.equals(active);
+        String current = on ? " aria-current=\"page\"" : "";
+        return "<a class=\"page-tab\" role=\"tab\" href=\"/?tab=" + name + "\" aria-selected=\"" + on + "\"" + current + ">" + label + "</a>";
+    }
+
+    static String verifyNotice(String verify) {
+        if ("sent".equals(verify)) {
+            return "<p class=\"notice\">A verification event was requested; it appears below when the transmitter sends it.</p>";
+        }
+        if ("failed".equals(verify)) return "<p class=\"problem\">The transmitter refused the verification request.</p>";
+        return "";
+    }
+
+    /** Rows of the PEP status map {@code /live-status} and {@code /pep-status} already expose. */
+    static String pepRows(Map<String, ?> status) {
+        StringBuilder rows = new StringBuilder();
+        for (String key : PEP_KEYS) {
+            if (status == null || !status.containsKey(key) || status.get(key) == null) continue;
+            rows.append("<tr><th>").append(esc(key)).append("</th><td>").append(esc(factText(status.get(key)))).append("</td></tr>");
+        }
+        return rows.toString();
+    }
+
+    static String factText(Object value) {
+        if (value instanceof Number number) {
+            double n = number.doubleValue();
+            if (!Double.isInfinite(n) && n == Math.rint(n)) return Long.toString(number.longValue());
+        }
+        return String.valueOf(value == null ? "" : value);
     }
 
     private static String esc(String value) {

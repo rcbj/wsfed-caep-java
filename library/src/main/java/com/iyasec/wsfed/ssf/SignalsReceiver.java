@@ -165,6 +165,17 @@ public final class SignalsReceiver {
         return stream;
     }
 
+    /** Asks the transmitter to deliver a verification event on this stream. */
+    public void verify(String state) {
+        Object endpoint = config == null ? null : config.get("verification_endpoint");
+        if (!(endpoint instanceof String url)) throw new WsFedError("ssf", "the transmitter publishes no verification_endpoint");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("stream_id", stream.get("stream_id"));
+        if (state != null && !state.isEmpty()) body.put("state", state);
+        Answer answer = call("POST", url, body);
+        if (answer.status != 200 && answer.status != 204) throw new WsFedError("ssf", "verification answered " + answer.status);
+    }
+
     /** The event types this receiver asks its stream for. */
     public List<String> eventsRequested() {
         return List.copyOf(eventsRequested);

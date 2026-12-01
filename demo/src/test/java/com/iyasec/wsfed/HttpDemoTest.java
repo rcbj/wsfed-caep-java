@@ -4,6 +4,7 @@
 package com.iyasec.wsfed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.iyasec.pep.Access;
@@ -129,6 +130,26 @@ class HttpDemoTest {
         assertTrue(page.contains(">Attribute-protected</a>"));
         assertTrue(page.contains(">Order 42</a>"));
         assertTrue(page.contains(StubIdp.IDP_ENTITY));
+        assertTrue(page.contains("role=\"tablist\""), page);
+        assertTrue(page.contains(">Identity</a>") && page.contains("CAEP &amp; RISC events") && page.contains(">Policy enforcement</a>"), page);
+        assertTrue(page.contains("data-tab=\"identity\""), page);
+        SignalsReceiver.SignalEvent seen = new SignalsReceiver.SignalEvent();
+        seen.type = "https://schemas.openid.net/secevent/caep/event-type/credential-change";
+        seen.jti = "cred-home";
+        app.remember(seen);
+        String events = new String(open("GET", "/?tab=events", null, "sid=" + sid).getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(events.contains("data-tab=\"events\""), events);
+        assertTrue(events.contains(">Request verification event</button>"), events);
+        assertTrue(events.contains("class=\"log-item\""), events);
+        assertTrue(events.contains("cred-home"), events);
+        assertFalse(events.contains("verification event requested"), events);
+        String pep = new String(open("GET", "/?tab=pep", null, "sid=" + sid).getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(pep.contains("data-tab=\"pep\""), pep);
+        assertTrue(pep.contains("<h2>Policy enforcement</h2>"), pep);
+        assertTrue(pep.contains("No policy enforcement point is configured."), pep);
+        HttpURLConnection verify = open("POST", "/signals/verify", "", "sid=" + sid);
+        assertEquals(303, verify.getResponseCode());
+        assertTrue(verify.getHeaderField("Location").contains("tab=events"), verify.getHeaderField("Location"));
         HttpURLConnection cleanup = open("GET", "/wsfed?wa=wsignoutcleanup1.0", null, "sid=" + sid);
         assertEquals("image/gif", cleanup.getHeaderField("Content-Type"));
         cleanup.getInputStream().readAllBytes();

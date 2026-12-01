@@ -132,6 +132,8 @@ class ConcurrencyDemoServerTest {
                 for (int u = 0; u < users; u++) {
                     String page = pages.get(u).get();
                     assertTrue(page.contains("Signed in as <strong>user-" + round + "-" + u + "</strong>"), "browser " + u + ": " + page);
+                    assertTrue(page.contains("role=\"tablist\"") && page.contains(">Identity</a>")
+                            && page.contains("CAEP &amp; RISC events") && page.contains(">Policy enforcement</a>"), "browser " + u + ": " + page);
                     for (int other = 0; other < users; other++) {
                         if (other != u) assertTrue(!page.contains("user-" + round + "-" + other + "<"), "browser " + u + " sees user " + other);
                     }
