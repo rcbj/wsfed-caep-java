@@ -628,6 +628,7 @@ public final class Demo {
 
     private static String move(String value, URI base) {
         URI next = URI.create(value);
+        if (next.getScheme() == null || next.getHost() == null) return value;
         String host = base.getHost() == null ? "" : base.getHost();
         String netloc = host.contains(":") ? "[" + host + "]" : host;
         if (base.getPort() >= 0) netloc += ":" + base.getPort();
