@@ -62,7 +62,7 @@ MAVEN_NAME = "wsfed-caep-java-authzen-maven"
 M2_VOLUME = "wsfed-caep-java-m2"
 MAVEN_IMAGE = "maven:3.9-eclipse-temurin-26"
 # The same commit the Dockerfile installs before the unit suite.
-IYAPEP = "1bcff484fec3311e4320ff3cab296fecb02c3cb4"
+IYAPEP = "cb22031ddd7e9186eea225ad330fb4047edb85c6"
 PEPS = {"central": "pep-wsfed-authzen-central", "local": "pep-wsfed-authzen-local"}
 APPLICATION_POLICY = "{{application-policy}}"
 
