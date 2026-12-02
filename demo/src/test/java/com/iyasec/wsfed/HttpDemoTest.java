@@ -4,8 +4,11 @@
 package com.iyasec.wsfed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.iyasec.pep.Access;
+import com.iyasec.pep.Decision;
 import com.iyasec.wsfed.demo.Demo;
 import com.iyasec.wsfed.ssf.SignalsReceiver;
 import com.sun.net.httpserver.HttpServer;
@@ -56,7 +59,48 @@ class HttpDemoTest {
 
     @AfterEach
     void stop() {
+        if (app != null) app.stop();
         if (server != null) server.stop(0);
+    }
+
+    @Test
+    void protectedPagesNeedASignInAndFailClosedWithoutAPep() throws Exception {
+        HttpURLConnection signedOut = open("GET", "/attribute-protected", null, null);
+        assertEquals(401, signedOut.getResponseCode());
+        assertTrue(errorBody(signedOut).contains("<h1>Sign in</h1>"));
+        assertEquals(401, open("POST", "/orders/42", "", null).getResponseCode());
+
+        HttpURLConnection login = open("GET", "/login", null, null);
+        Map<String, String> params = query(URI.create(login.getHeaderField("Location")).getRawQuery());
+        String pending = cookie(login, "wsfed_pending");
+        String form = "wa=wsignin1.0&wresult=" + URLEncoder.encode(StubIdp.wresult(), StandardCharsets.UTF_8)
+                + "&wctx=" + URLEncoder.encode(params.get("wctx"), StandardCharsets.UTF_8);
+        String sid = cookie(open("POST", "/wsfed", form, "wsfed_pending=" + pending), "sid");
+        HttpURLConnection denied = open("GET", "/orders/42", null, "sid=" + sid);
+        assertEquals(403, denied.getResponseCode());
+        String page = errorBody(denied);
+        assertTrue(page.contains("<h1>No decision</h1>"));
+        assertTrue(page.contains("could not decide"));
+        assertTrue(page.contains("acct-menu"));
+        assertTrue(page.contains("Attribute-protected"));
+        assertEquals(403, open("POST", "/orders/42", "", "sid=" + sid).getResponseCode());
+    }
+
+    @Test
+    void pepStatusIsForASignedInBrowserOnly() throws Exception {
+        HttpURLConnection signedOut = open("GET", "/pep-status", null, null);
+        assertEquals(401, signedOut.getResponseCode());
+        assertEquals("sign in first", errorBody(signedOut));
+        HttpURLConnection login = open("GET", "/login", null, null);
+        Map<String, String> params = query(URI.create(login.getHeaderField("Location")).getRawQuery());
+        String pending = cookie(login, "wsfed_pending");
+        String form = "wa=wsignin1.0&wresult=" + URLEncoder.encode(StubIdp.wresult(), StandardCharsets.UTF_8)
+                + "&wctx=" + URLEncoder.encode(params.get("wctx"), StandardCharsets.UTF_8);
+        String sid = cookie(open("POST", "/wsfed", form, "wsfed_pending=" + pending), "sid");
+        HttpURLConnection signedIn = open("GET", "/pep-status", null, "sid=" + sid);
+        assertEquals(200, signedIn.getResponseCode());
+        assertTrue(body(signedIn).contains("\"configured\":false"));
+        assertEquals(401, open("GET", "/pep-status", null, "sid=forged.value").getResponseCode());
     }
 
     @Test
@@ -79,7 +123,33 @@ class HttpDemoTest {
         HttpURLConnection home = open("GET", "/", null, "sid=" + sid);
         String page = new String(home.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         assertTrue(page.contains("Signed in as <strong>alice-1234</strong>"));
+        assertTrue(page.contains("class=\"menu-name\""));
+        assertTrue(page.contains("href=\"/login?prompt=login\""));
+        assertTrue(page.contains("Sign in with another account"));
+        assertTrue(page.contains("action=\"/logout\""));
+        assertTrue(page.contains(">Attribute-protected</a>"));
+        assertTrue(page.contains(">Order 42</a>"));
         assertTrue(page.contains(StubIdp.IDP_ENTITY));
+        assertTrue(page.contains("role=\"tablist\""), page);
+        assertTrue(page.contains(">Identity</a>") && page.contains("CAEP &amp; RISC events") && page.contains(">Policy enforcement</a>"), page);
+        assertTrue(page.contains("data-tab=\"identity\""), page);
+        SignalsReceiver.SignalEvent seen = new SignalsReceiver.SignalEvent();
+        seen.type = "https://schemas.openid.net/secevent/caep/event-type/credential-change";
+        seen.jti = "cred-home";
+        app.remember(seen);
+        String events = new String(open("GET", "/?tab=events", null, "sid=" + sid).getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(events.contains("data-tab=\"events\""), events);
+        assertTrue(events.contains(">Request verification event</button>"), events);
+        assertTrue(events.contains("class=\"log-item\""), events);
+        assertTrue(events.contains("cred-home"), events);
+        assertFalse(events.contains("verification event requested"), events);
+        String pep = new String(open("GET", "/?tab=pep", null, "sid=" + sid).getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(pep.contains("data-tab=\"pep\""), pep);
+        assertTrue(pep.contains("<h2>Policy enforcement</h2>"), pep);
+        assertTrue(pep.contains("No policy enforcement point is configured."), pep);
+        HttpURLConnection verify = open("POST", "/signals/verify", "", "sid=" + sid);
+        assertEquals(303, verify.getResponseCode());
+        assertTrue(verify.getHeaderField("Location").contains("tab=events"), verify.getHeaderField("Location"));
         HttpURLConnection cleanup = open("GET", "/wsfed?wa=wsignoutcleanup1.0", null, "sid=" + sid);
         assertEquals("image/gif", cleanup.getHeaderField("Content-Type"));
         cleanup.getInputStream().readAllBytes();
@@ -92,7 +162,7 @@ class HttpDemoTest {
     }
 
     @Test
-    void liveStatusRecordsEventsAndSessionRevokedEndsTheOnlySession() throws Exception {
+    void liveStatusRecordsEventsAndSessionRevokedEndsThatPersonsSession() throws Exception {
         String idle = body(open("GET", "/live-status", null, null));
         Map<String, Object> before = Json.object(Json.parse(idle));
         assertEquals(Boolean.FALSE, before.get("signedIn"));
@@ -125,22 +195,79 @@ class HttpDemoTest {
         Map<String, Object> still = Json.object(Json.parse(body(open("GET", "/live-status", null, "sid=" + sid))));
         assertEquals(Boolean.TRUE, still.get("signedIn"));
 
+        // A session-revoked naming nobody this demo knows ends nothing.
+        SignalsReceiver.SignalEvent nobody = new SignalsReceiver.SignalEvent();
+        nobody.type = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
+        nobody.jti = "rev-nobody";
+        nobody.sessions = List.of();
+        nobody.subject = Map.of("idp_session", "unknown-sign-on-session");
+        app.remember(nobody);
+        assertEquals(Boolean.TRUE, Json.object(Json.parse(body(open("GET", "/live-status", null, "sid=" + sid)))).get("signedIn"));
+
+        // iya-sts names the person (iss_sub) beside a sign-on session the index does not know.
         SignalsReceiver.SignalEvent revoked = new SignalsReceiver.SignalEvent();
         revoked.type = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
         revoked.jti = "rev-1";
         revoked.sessions = List.of();
+        revoked.subject = Map.of("person", "urn:uuid:alice", "idp_session", "unknown-sign-on-session");
         app.remember(revoked);
         String endedRaw = body(open("GET", "/live-status", null, "sid=" + sid));
         Map<String, Object> ended = Json.object(Json.parse(endedRaw));
         assertEquals(Boolean.FALSE, ended.get("signedIn"));
         assertEquals(null, ended.get("subject"));
         List<?> events = (List<?>) ended.get("events");
-        assertEquals(3, events.size());
+        assertEquals(4, events.size());
         assertEquals("https://schemas.openid.net/secevent/caep/event-type/credential-change", ((Map<?, ?>) events.get(0)).get("type"));
         assertEquals("cred-1", ((Map<?, ?>) events.get(0)).get("jti"));
-        assertEquals("https://schemas.openid.net/secevent/caep/event-type/session-revoked", ((Map<?, ?>) events.get(2)).get("type"));
-        assertEquals("rev-1", ((Map<?, ?>) events.get(2)).get("jti"));
+        assertEquals("https://schemas.openid.net/secevent/caep/event-type/session-revoked", ((Map<?, ?>) events.get(3)).get("type"));
+        assertEquals("rev-1", ((Map<?, ?>) events.get(3)).get("jti"));
         assertTrue(!endedRaw.contains("token") && !endedRaw.contains("wresult"));
+    }
+
+    @Test
+    void theMenuNamesTheUsernameAndAnotherAccountAsksAgain() throws Exception {
+        WsFedLogin login = new WsFedLogin();
+        login.nameId = "urn:opaque:7";
+        assertEquals("urn:opaque:7", Demo.displayName(login));
+        login.attributes.put("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name", List.of("alice"));
+        assertEquals("alice", Demo.displayName(login));
+        login.attributes.put("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn", List.of("alice@corp"));
+        assertEquals("alice@corp", Demo.displayName(login));
+        login.attributes.put("urn:example:username", List.of("ali"));
+        assertEquals("ali", Demo.displayName(login));
+        login.attributeFriendlyNames.put("urn:oid:0.9.2342.19200300.100.1.99", "preferred_username");
+        WsFedLogin friendly = new WsFedLogin();
+        friendly.nameId = "urn:opaque:8";
+        friendly.attributes.put("urn:oid:0.9.2342.19200300.100.1.99", List.of("bob"));
+        friendly.attributeFriendlyNames.put("urn:oid:0.9.2342.19200300.100.1.99", "preferred_username");
+        assertEquals("bob", Demo.displayName(friendly));
+        String menu = Demo.userMenu(login);
+        assertTrue(menu.contains("class=\"menu-name\""));
+        assertTrue(menu.contains(">ali</span>"));
+        assertTrue(menu.contains("href=\"/login?prompt=login\""));
+        assertTrue(menu.contains("Sign in with another account"));
+        assertTrue(menu.contains("action=\"/logout\""));
+        assertTrue(!menu.contains("urn:opaque:7"));
+
+        HttpURLConnection again = open("GET", "/login?prompt=login", null, null);
+        assertEquals("0", query(URI.create(again.getHeaderField("Location")).getRawQuery()).get("wfresh"));
+        HttpURLConnection plain = open("GET", "/login", null, null);
+        assertTrue(!query(URI.create(plain.getHeaderField("Location")).getRawQuery()).containsKey("wfresh"));
+
+        String order = Demo.decisionPage(Access.of("read", "order", "42"), Decision.permit(List.of(), List.of()));
+        assertTrue(order.contains("<h1>Order 42</h1>"));
+        String allowed = Demo.decisionPage(Access.of("read", "attribute-protected", "attr1"), Decision.permit(List.of(), List.of()));
+        assertTrue(allowed.contains("<h1>Allowed</h1>"));
+        String denied = Demo.decisionPage(Access.of("read", "attribute-protected", "attr1"), Decision.deny("attr1"));
+        assertTrue(denied.contains("<h1>Not allowed</h1>"));
+        assertTrue(denied.contains("The PEP denied it"));
+        assertTrue(!denied.contains("could not decide"));
+        String missing = Demo.decisionPage(Access.of("write", "order", "42"), Decision.unavailable("no policy is held yet"));
+        assertTrue(missing.contains("<h1>No decision</h1>"));
+        assertTrue(missing.contains("could not decide"));
+        assertTrue(!missing.contains("<h1>Not allowed</h1>"));
+        String writeDenied = Demo.decisionPage(Access.of("write", "order", "42"), Decision.deny("no"));
+        assertTrue(writeDenied.contains("<h1>Not allowed</h1>"));
     }
 
     @Test
@@ -155,6 +282,12 @@ class HttpDemoTest {
     private static String body(HttpURLConnection conn) throws Exception {
         assertEquals(200, conn.getResponseCode());
         return new String(conn.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    }
+
+    private static String errorBody(HttpURLConnection conn) throws Exception {
+        var stream = conn.getErrorStream();
+        if (stream == null) return "";
+        return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
     }
 
     private HttpURLConnection open(String method, String path, String body, String cookie) throws Exception {

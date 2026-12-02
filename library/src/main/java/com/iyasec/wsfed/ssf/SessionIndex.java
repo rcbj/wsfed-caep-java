@@ -12,7 +12,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
 
-/** Which local sessions belong to which person and which identity-provider session. */
+/**
+ * Which local sessions belong to which person and which identity-provider
+ * session. Thread-safe: every method holds the index's lock, so sign-ins,
+ * sign-outs and the Shared Signals poll thread may use one index at once.
+ */
 public final class SessionIndex {
     public static final String DEFAULT_SUBJECT_ATTRIBUTE = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier";
     public static final List<String> MAIL_ATTRIBUTES = List.of(
@@ -40,7 +44,7 @@ public final class SessionIndex {
         this.max = max;
     }
 
-    public void add(Session session) {
+    public synchronized void add(Session session) {
         if (sessions.size() >= max && !sessions.containsKey(session.localId)) {
             Instant now = Instant.now();
             Iterator<Map.Entry<String, Session>> it = sessions.entrySet().iterator();
@@ -55,8 +59,18 @@ public final class SessionIndex {
         sessions.put(session.localId, stored);
     }
 
-    public void remove(String localId) {
+    public synchronized void remove(String localId) {
         sessions.remove(localId);
+    }
+
+    /** Removes the session and returns it, or null when it was not tracked. */
+    public synchronized Session take(String localId) {
+        return sessions.remove(localId);
+    }
+
+    /** Tracked, and not past its expiry. An expired session is dropped. */
+    public boolean contains(String localId) {
+        return !find(session -> localId.equals(session.localId)).isEmpty();
     }
 
     public List<String> byPerson(String person) {
@@ -72,7 +86,7 @@ public final class SessionIndex {
         return find(session -> idpSession.equals(session.idpSession));
     }
 
-    private List<String> find(Predicate<Session> match) {
+    private synchronized List<String> find(Predicate<Session> match) {
         Instant now = Instant.now();
         List<String> out = new ArrayList<>();
         Iterator<Map.Entry<String, Session>> it = sessions.entrySet().iterator();
