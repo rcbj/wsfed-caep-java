@@ -51,7 +51,7 @@ import org.junit.jupiter.api.Test;
  * and the other user is refused only the attribute page.
  */
 class DemoFlowTest {
-    private static final String ALLOWED = "wsfed-demo-user";
+    private static final String ALLOWED = "wsfed-caep-java-demo-user";
     private static final String DENIED = "wsfed-demo-denied";
     private static final String PEP = "pep-wsfed-java";
     private static final String VERIFICATION = Events.EVENT.get("verification");
