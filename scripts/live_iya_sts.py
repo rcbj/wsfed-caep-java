@@ -43,7 +43,7 @@ is printed.
 #2026-#2028 (IYA_STS_IMAGE). The install script runs with --pep central and
 writes the pep section; a copy, demo/wsfed.pep-local.json, says local. Central
 runs first (GET /orders/42 is 200, POST is 403, GET /attribute-protected is
-200 for the test user and 403 for wsfed-demo-user-denied, who still reads the
+200 for the test user and 403 for wsfed-caep-java-demo-user-denied, who still reads the
 order). Then the same image runs with WSFED_CONFIG naming the local copy: the
 same checks, then the application's own policy is rewritten to deny read, and
 within PEP_FLIP_TIMEOUT seconds (30) the GET must be 403 because
@@ -100,7 +100,7 @@ PROFILE = {
     "configure": ["python3", "scripts/configure_iya_sts.py"],
     "config_file": "demo/wsfed.json",
     "password_env": "WSFED_DEMO_USER_PASSWORD",
-    "test_user": "wsfed-demo-user",
+    "test_user": "wsfed-caep-java-demo-user",
 }
 
 
