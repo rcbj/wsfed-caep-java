@@ -139,7 +139,7 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 
 A missing `pep` section means the PEP is off. A present section without the package on the classpath is refused when the configuration is read, with `WsFedError` code `config`: `pep is configured, and this build has no embedded PEP: add the optional dependency com.iyasec:iya-pep to the application (docs/remote-pep.md)`. `PepSupport.available()` says whether it is there. `decide`, `decideSession` and `pep()` name the package's types, so call them only in an application that has it.
 
-`iya-pep` is not on Maven Central yet. The Dockerfile `test` stage (`maven:3.9-eclipse-temurin-26`) and the `build` stage fetch `https://github.com/rcbj/iya-pep-java.git` at a pinned commit (`f2f30bda59f2a9254cf286e096bf95d380b4587c`, in `Dockerfile`), never a branch, and install it with `mvn -B -DskipTests install` before this library's `mvn -B test` and before the demo is packaged, so the PEP tests always run. The fetch is one attempt. This library stays on `develop` until `iya-pep` is published, because a merge to `main` publishes `wsfed-caep`. The bytecode this library compiles is 17. The image that runs the demo is `eclipse-temurin:25-jre`.
+`com.iyasec:iya-pep:0.1.0` is on Maven Central. The Dockerfile `test` stage (`maven:3.9-eclipse-temurin-26`) and the `build` stage resolve it from there by version before this library's `mvn -B test` and before the demo is packaged, so the PEP tests always run. The bytecode this library compiles is 17. The image that runs the demo is `eclipse-temurin:25-jre`.
 
 ## Configure
 
