@@ -61,8 +61,6 @@ STS_NAME = "iya-sts-live-wsfed-caep-java-authzen"
 MAVEN_NAME = "wsfed-caep-java-authzen-maven"
 M2_VOLUME = "wsfed-caep-java-m2"
 MAVEN_IMAGE = "maven:3.9-eclipse-temurin-26"
-# The same commit the Dockerfile installs before the unit suite.
-IYAPEP = "f2f30bda59f2a9254cf286e096bf95d380b4587c"
 PEPS = {"central": "pep-wsfed-authzen-central", "local": "pep-wsfed-authzen-local"}
 APPLICATION_POLICY = "{{application-policy}}"
 
@@ -87,19 +85,9 @@ process.stdin.on('end', () => {
 });
 """
 
-MAVEN_TEST = f"""
+# iya-pep 0.1.0 resolves from Maven Central into the repository volume.
+MAVEN_TEST = """
 set -eu
-if [ ! -f /root/.m2/repository/com/iyasec/iya-pep/0.1.0/iya-pep-0.1.0.jar ]; then
-  apt-get update
-  apt-get install -y --no-install-recommends git ca-certificates
-  rm -rf /var/lib/apt/lists/*
-  git init /tmp/iya-pep-java
-  git -C /tmp/iya-pep-java remote add origin https://github.com/rcbj/iya-pep-java.git
-  git -C /tmp/iya-pep-java fetch --depth 1 origin {IYAPEP}
-  git -C /tmp/iya-pep-java checkout --detach FETCH_HEAD
-  mvn -B -DskipTests -f /tmp/iya-pep-java/pom.xml install
-  rm -rf /tmp/iya-pep-java
-fi
 mvn -B -f library/pom.xml test -Dtest=AuthzenTest#authzenLive -Dsurefire.failIfNoSpecifiedTests=false
 """
 
