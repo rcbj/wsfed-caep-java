@@ -34,6 +34,10 @@ iya-sts#1206. `com.iyasec:iya-pep:0.1.0` is an optional dependency (`<optional>t
 
 `docs/remote-pep.md` is the user guide.
 
+## Signature algorithms
+
+`JwsAlgorithms` verifies every asymmetric JWS algorithm iya-sts signs: RS/PS/ES 256/384/512, ES256K, `EdDSA` on Ed25519 and Ed448 (the key's `crv` decides) and `Ed25519`, ML-DSA-44/65/87, SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s, and the seven composite ML-DSA algorithms (-07 and -03 ECDSA encodings). The key must fit the algorithm (`keyFits`). RSA, NIST ECDSA and EdDSA are the JDK's; ES256K, ML-DSA (with the composite Label as context), SLH-DSA and SHAKE256 are Bouncy Castle's lightweight API (`bcprov-jdk18on`), no provider registered. `SignatureVectorsTest` runs the iya-sts interop vectors in `library/src/test/resources/sig-interop-vectors` (data only; regenerate with sig-interop-vectors/generate.mjs) and fails when an allow-listed algorithm has no passing vector. Never read or copy iya-sts source (BUSL-1.1); the vectors and its SPEC.md are enough. `XmlSignature` also accepts ecdsa-sha256/384 (raw r||s, DER read too), ml-dsa-44/65/87 and slh-dsa-sha2-128s (draft-eastlake-rfc9231bis-xmlsec-uris-11 URIs, pure, empty context) with EC, ML-DSA or SLH-DSA certificates; a Reference without a canonicalization Transform is inclusive C14N 1.0. `XmlSignatureVectorsTest` runs the XML vectors.
+
 ## Errors
 
 `Caught.error` records a caught exception through `java.lang.System.Logger`, including the stack, and the method then throws the `WsFedError` it already threw. The caught exception is the cause. `Caught.warn` is the same record when the method recovers and does not throw: a later signing key, a poll retry, a false verification, sign-out cleanup, or a handler that must still acknowledge the Security Event Token. A `catch (WsFedError)` that only throws that error again is not logged a second time.
