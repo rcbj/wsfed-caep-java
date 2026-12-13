@@ -372,11 +372,15 @@ class RpTest {
     @Test
     void decryptsEncryptedAssertions() {
         RelyingParty rp = RelyingParty.create(config());
+        RelyingParty cbc = RelyingParty.create(config(Map.of("allowCbcDecryption", Boolean.TRUE), null));
         for (String cipher : List.of("aes-256-gcm", "aes-128-cbc")) {
-            WsFedLogin who = post(rp, StubIdp.wresult(StubIdp.encrypt(StubIdp.signedAssertion(null).xml, cipher, "mgf1p", "EncryptedAssertion"), "2005", null, null, 3_600_000), "_r");
+            WsFedLogin who = post(cipher.endsWith("cbc") ? cbc : rp, StubIdp.wresult(StubIdp.encrypt(StubIdp.signedAssertion(null).xml, cipher, "mgf1p", "EncryptedAssertion"), "2005", null, null, 3_600_000), "_r");
             assertEquals("alice-1234", who.nameId);
             assertTrue(who.encrypted);
         }
+        // AES-CBC is refused unless the configuration allows it (#84).
+        rejects(() -> post(rp, StubIdp.wresult(StubIdp.encrypt(StubIdp.signedAssertion(null).xml, "aes-128-cbc", "mgf1p", "EncryptedAssertion"), "2005", null, null, 3_600_000), "_r"),
+            "decryption", "allowCbcDecryption");
         WsFedLogin who = post(rp, StubIdp.wresult(StubIdp.encrypt(StubIdp.signedAssertion(null).xml, "aes-256-gcm", "oaep256", null), "2005", null, null, 3_600_000), "_r");
         assertTrue(who.encrypted);
     }

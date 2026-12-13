@@ -12,8 +12,6 @@ import java.security.KeyFactory;
 import java.security.PrivateKey;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
-import java.security.interfaces.RSAPrivateCrtKey;
-import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -47,6 +45,7 @@ public final class Config {
         out.clockSkewMs = fractional ? (long) (skewDouble * 1000) : skew.longValue() * 1000;
         out.wantAssertionsEncrypted = flag(config, "wantAssertionsEncrypted", false);
         out.allowUnsolicited = flag(config, "allowUnsolicited", false);
+        out.allowCbcDecryption = flag(config, "allowCbcDecryption", false);
         out.requestTokenType = flag(config, "requestTokenType", true);
         if (config.containsKey("signals") && !flag(config, "signals", true)) out.signals = Boolean.FALSE;
         boolean hasKey = config.get("privateKey") != null;
@@ -54,13 +53,13 @@ public final class Config {
         if (hasKey != hasCert) throw new WsFedError("config", "privateKey and certificate go together: give both or neither");
         if (hasKey) {
             try {
-                PrivateKey key = privateKey(material(String.valueOf(config.get("privateKey")), base, "privateKey"));
+                String pem = material(String.valueOf(config.get("privateKey")), base, "privateKey");
+                XmlEncryption.DecryptionKey decryption = XmlEncryption.DecryptionKey.fromPem(pem);
                 X509Certificate certificate = certificate(material(String.valueOf(config.get("certificate")), base, "certificate"));
-                if (!(key instanceof RSAPrivateCrtKey rsa) || !(certificate.getPublicKey() instanceof RSAPublicKey pub)
-                        || !rsa.getModulus().equals(pub.getModulus()) || !rsa.getPublicExponent().equals(pub.getPublicExponent())) {
-                    throw new WsFedError("config", "the certificate is not for the private key");
-                }
-                out.privateKey = key;
+                if (!decryption.matches(certificate)) throw new WsFedError("config", "the certificate is not for the private key");
+                out.decryptionKey = decryption;
+                // The JDK form, for the receiver's mutual TLS; the JDK of bytecode 17 holds no ML-KEM key.
+                out.privateKey = decryption.type().startsWith("ML-KEM") ? null : Keys.loadPrivateKey(pem);
                 out.certificate = certificate;
             } catch (WsFedError err) {
                 throw err;
