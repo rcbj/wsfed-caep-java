@@ -86,23 +86,34 @@ public final class IdpMetadata {
         return new IdpMetadata(identifier, endpoint, offered, signing);
     }
 
+    /** What is accepted for a decryption key of this type, in the order metadata lists it. */
+    public static java.util.List<String> encryptionMethods(String keyType, boolean allowCbc) {
+        java.util.List<String> out = new java.util.ArrayList<>(XmlEncryption.GCM_CIPHERS);
+        if (allowCbc) out.addAll(XmlEncryption.CBC_CIPHERS);
+        out.addAll(XmlEncryption.KEY_METHODS.getOrDefault(keyType == null ? "RSA" : keyType, java.util.List.of()));
+        return java.util.List.copyOf(out);
+    }
+
     public static String writeRp(String realm, String replyUrl, X509Certificate certificate) {
+        return writeRp(realm, replyUrl, certificate, "RSA", false);
+    }
+
+    /**
+     * The relying party's metadata. The certificate goes in {@code KeyDescriptor use="encryption"}
+     * with an {@code EncryptionMethod} for exactly what {@link XmlEncryption#decryptElement} accepts
+     * with a key of this type: the AES-GCM ciphers, the AES-CBC ones only when allowed, then the
+     * key methods (RSA-OAEP, ECDH-ES or ML-KEM).
+     *
+     * @param keyType {@code RSA}, {@code EC} or {@code ML-KEM-512}/{@code -768}/{@code -1024}
+     */
+    public static String writeRp(String realm, String replyUrl, X509Certificate certificate, String keyType, boolean allowCbc) {
         String key = "";
         if (certificate != null) {
-            String body = Xmls.pemBody(new String(java.util.Base64.getMimeEncoder(64, "\n".getBytes()).encode(certificate.getPublicKey() == null ? new byte[0] : encoded(certificate)), StandardCharsets.US_ASCII));
-            try {
-                body = Xmls.pemBody(new String(certificate.getEncoded() == null ? new byte[0] : pemOf(certificate).getBytes(StandardCharsets.US_ASCII), StandardCharsets.US_ASCII));
-            } catch (Exception ignored) {
-                Caught.error(ignored);
-                body = "";
+            String body = Xmls.pemBody(pemOf(certificate));
+            StringBuilder methods = new StringBuilder();
+            for (String method : encryptionMethods(keyType, allowCbc)) {
+                methods.append("\n      <md:EncryptionMethod Algorithm=\"").append(method).append("\"/>");
             }
-            String pem = pemOf(certificate);
-            body = Xmls.pemBody(pem);
-            String methods = ""
-                    + "\n      <md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes256-gcm\"/>"
-                    + "\n      <md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes128-gcm\"/>"
-                    + "\n      <md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#rsa-oaep\"/>"
-                    + "\n      <md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"/>";
             key = "    <md:KeyDescriptor use=\"encryption\">\n      <ds:KeyInfo><ds:X509Data><ds:X509Certificate>"
                     + body + "</ds:X509Certificate></ds:X509Data></ds:KeyInfo>" + methods + "\n    </md:KeyDescriptor>\n";
         }
@@ -125,13 +136,6 @@ public final class IdpMetadata {
         } catch (Exception err) {
             Caught.error(err);
             throw new WsFedError("metadata", "the relying party certificate cannot be encoded", err);
-        }
-    }
-
-    private static byte[] encoded(X509Certificate certificate) {
-        try { return certificate.getEncoded(); } catch (Exception err) {
-            Caught.warn(err);
-            return new byte[0];
         }
     }
 
