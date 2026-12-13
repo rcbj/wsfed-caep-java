@@ -73,6 +73,8 @@ The `Concurrency*` tests in `library/src/test` and `demo/src/test` hold these: e
 
 ## Signature algorithms
 
+### Verified
+
 This library verifies every signature iya-sts can put on what it receives: the JWS on each Security Event Token (`ssf.Jws.verify`, which `SignalsReceiver` runs on every polled SET) and the XML Signature on the SAML 2.0 assertion inside the WS-Federation token (`XmlSignature.verify`, which `TokenValidator` runs; the RSTR itself carries no signature). The algorithm is taken from the library's own list and must fit the key, never from the token alone. `JwsAlgorithms.ASYMMETRIC` is the JWS list and `XmlSignature.SIGNATURES` the XML list.
 
 | Algorithm | Kind | Verified on | Notes |
@@ -119,6 +121,33 @@ This library verifies every signature iya-sts can put on what it receives: the J
 - **iya-sts ECDSA assertions (rcbj/iya-sts#2692).** Until that defect is fixed, an ECDSA-signed assertion from iya-sts fails its digest once it is nested in another element, because iya-sts lists only `enveloped-signature` and omits the exclusive-c14n Transform, so the assertion is canonicalized inclusively with the RSTR's namespaces. In WS-Federation the assertion is always nested in the RSTR, so an iya-sts realm that signs assertions with ECDSA does not sign in here; use an RSA or post-quantum signing key. This library follows XML Signature and does not work around it.
 - **Runtime.** Java 17 or later (bytecode 17). RSA, ECDSA on the NIST curves and EdDSA run on the JDK. ES256K, ML-DSA, SLH-DSA, the composites and SHAKE256 run on Bouncy Castle's lightweight API (`org.bouncycastle:bcprov-jdk18on` 1.87, the MIT-style Bouncy Castle Licence), with no security provider registered: the JDK no longer has secp256k1, has ML-DSA only from JDK 24 and without the context string composites need, and has no SLH-DSA. Canonicalization is Apache Santuario (`org.apache.santuario:xmlsec` 4.0.4, Apache-2.0).
 - **Interop.** `SignatureVectorsTest` and `XmlSignatureVectorsTest` run the vectors produced by iya-sts's own signer (`library/src/test/resources/sig-interop-vectors`, data only): every valid vector must verify and every altered one must be refused, and `everyListedAlgorithmHasAPassingVector` and `everyAcceptedSignatureMethodHasAPassingVector` fail if an allowed algorithm has no passing vector.
+
+### Signed by the library
+
+WS-Federation itself signs nothing here: the sign-in redirect (`wa=wsignin1.0`, `RelyingParty.login`) and sign-out are plain query strings, and the relying-party metadata `IdpMetadata.writeRp` writes is unsigned.
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| The self-signed relying-party certificate (`X509Material.createNamedKeyPair`, run by `Cli generate-keys`) | `sha256WithRSAEncryption` (`SHA256withRSA`, OID `1.2.840.113549.1.1.11`) | the only one | a new RSA key of 2048, 3072 or 4096 bits | `--bits`, default 3072; any other size is refused |
+| TLS client authentication on the Shared Signals stream (mutual TLS) | the JDK TLS stack signs the handshake; the library does not | — | `ssf.clientKey` (PKCS#8 RSA or EC, PKCS#1 RSA, SEC 1 EC) or, without it, `privateKey` (`Keys.loadPrivateKey`) | `ssf.clientCertificate` / `ssf.clientKey` |
+
+- The embedded PEP (a `pep` section) signs its own RFC 7523 assertion and DPoP proofs in the optional `com.iyasec:iya-pep` package, not here: `ES256` for its P-256 key, `RS256` for an RSA key of 2048 bits or more, from `pep.assertionKey`. `EmbeddedPep` refuses a PEP key that is `privateKey`.
+
+## Encryption algorithms
+
+The library decrypts; it never encrypts. Decryption is `XmlEncryption.decryptElement` with the relying party's `privateKey`, which must be an RSA PKCS#8 key matching `certificate` (`Config`); the library sets no minimum size on it (`generate-keys` makes 2048, 3072 or 4096 bits).
+
+| What | Key management (key transport) | Content encryption | Refused | Config |
+|---|---|---|---|---|
+| `saml:EncryptedAssertion`, or a bare `xenc:EncryptedData`, as the RSTR's token (`TokenValidator`) | `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p` (DigestMethod SHA-1 only, the default when absent); `http://www.w3.org/2009/xmlenc11#rsa-oaep` with DigestMethod `http://www.w3.org/2000/09/xmldsig#sha1`, `http://www.w3.org/2001/04/xmlenc#sha256`, `http://www.w3.org/2001/04/xmldsig-more#sha384` or `http://www.w3.org/2001/04/xmlenc#sha512` and MGF `http://www.w3.org/2009/xmlenc11#mgf1sha1`/`mgf1sha256`/`mgf1sha384`/`mgf1sha512` (MGF1 with SHA-1 when absent). The OAEP digest and the MGF1 hash must be the same; no `OAEPparams` label. The first `xenc:EncryptedKey` inside the element is used | `http://www.w3.org/2009/xmlenc11#aes128-gcm`, `#aes192-gcm`, `#aes256-gcm` (96-bit IV, 128-bit tag); `http://www.w3.org/2001/04/xmlenc#aes128-cbc`, `#aes192-cbc`, `#aes256-cbc` | RSA PKCS#1 v1.5 key transport (`xmlenc#rsa-1_5`), key agreement (ECDH-ES, DH) and AES key wrap (`kw-aes*`), any other content algorithm (3DES included), an OAEP digest that differs from its MGF1 hash, a content key of the wrong length | `privateKey` and `certificate`; `wantAssertionsEncrypted` (default `false`) refuses an unencrypted assertion. Without `privateKey`, an encrypted token is refused |
+| `saml:EncryptedID` in the assertion's Subject | as above | as above | as above | as above |
+| `saml:EncryptedAttribute` in an AttributeStatement | as above | as above | as above | as above |
+
+- **Published encryption key.** `IdpMetadata.writeRp` (`Cli metadata`) puts `certificate` in a `KeyDescriptor use="encryption"` with `EncryptionMethod`s `http://www.w3.org/2009/xmlenc11#aes256-gcm`, `#aes128-gcm`, `http://www.w3.org/2009/xmlenc11#rsa-oaep` and `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p`. AES-192-GCM and AES-CBC are accepted on receipt but not advertised.
+- **AES-CBC** is accepted because XML Encryption 1.1 still allows it; it has no integrity of its own. The decrypted assertion must still carry a valid XML Signature from the identity provider before it is used.
+- No JWE is sent or accepted. TLS is the JDK's (`javax.net.ssl`, `HttpClient`).
+
+**Other cryptography:** the `wctx` id is 20 bytes from `java.security.SecureRandom` (`RelyingParty.login`); assertion ids are remembered per identity provider until they expire (`MemoryReplayCache`, no hashing); XML Signature digests SHA-256/384/512 as above; a SHA-1 subject key identifier in the generated certificate (`X509Material`, an identifier, not a signature).
 
 ## Errors
 
