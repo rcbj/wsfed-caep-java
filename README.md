@@ -17,7 +17,7 @@ RelyingParty.LoginRequest request = rp.login(Map.of("relayState", "/"));
 WsFedLogin who = rp.handleReply(Map.of("method", "POST", "url", "/wsfed", "body", body), request.id);
 ```
 
-Methods are the TypeScript names: `fromFile`, `login`, `handleReply`, `resolveConfig`, `readConfigFile`. JSON keys match the Node configuration: `realm`, `replyUrl`, `idpMetadata`, `privateKey`, `certificate`, `idpCa`, `idpEntityId`, `clockSkewSeconds`, `wantAssertionsEncrypted`, `allowUnsolicited`, `requestTokenType`, `signals`, `ssf`, `pep`. `file:` and `env:` prefixes are accepted. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`.
+Methods are the TypeScript names: `fromFile`, `login`, `handleReply`, `resolveConfig`, `readConfigFile`. JSON keys match the Node configuration: `realm`, `replyUrl`, `idpMetadata`, `privateKey`, `certificate`, `idpCa`, `idpEntityId`, `clockSkewSeconds`, `wantAssertionsEncrypted`, `allowCbcDecryption` (default `false`, [Encryption algorithms](docs/algorithms.md#encryption-algorithms)), `allowUnsolicited`, `requestTokenType`, `signals`, `ssf`, `pep`. `file:` and `env:` prefixes are accepted. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`.
 
 `signals` omitted or `true` is on. The resolved configuration leaves `signals` null in that case. `false` is kept as `Boolean.FALSE`, does not start a receiver, and does not require transmitter metadata. Sign-in is unchanged either way: WS-Federation does not send OAuth scopes. Any other value raises a config error whose message is `signals must be true or false`.
 
@@ -71,6 +71,10 @@ One `RelyingParty`, one `SignalsReceiver` and one `SessionIndex` are meant to be
 
 The `Concurrency*` tests in `library/src/test` and `demo/src/test` hold these: eight people signing in at once, one assertion posted by eight threads, the stores under concurrent add, find and remove, a session-revoked for one person among several, Add Subject racing Remove Subject, polls racing `stop`, and eight browsers on the demo's own server.
 
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Errors
 
 A caught exception is written to `java.lang.System.Logger` with its stack. The JDK sends that logger to `java.util.logging` unless the application installs a `System.LoggerFinder`. Where this library already threw `WsFedError`, it still throws `WsFedError`, and the caught exception is the cause.
@@ -85,7 +89,7 @@ A catch that recovers does not throw. It is still logged. A poll is retried, the
 docker build --target test .
 ```
 
-The suite runs in a container. It includes a stub identity provider. It does not need a live iya-sts. XML signatures use Santuario canonicalization and JDK RSA. The Shared Signals JWS uses Nimbus.
+The suite runs in a container. It includes a stub identity provider. It does not need a live iya-sts. Signatures are verified as [Signature algorithms](docs/algorithms.md#signature-algorithms) describes.
 
 `python3 scripts/live_iya_sts.py` is the live half. It starts a fresh iya-sts when `IYA_STS_URL` is unset (or from `IYA_STS_IMAGE`), copies the checkout to a scratch build context without `demo/generated`, builds the demo image, generates the key pair inside it, runs the install script with host `python3` (which writes `idpCa`'s chain), builds the image again so it carries that chain, checks the image's `demo/generated` holds only `idp-ca.pem`, and runs the demo with the key pair and IdP metadata mounted file by file, plus `ssf-client.key` and `ssf-client.crt` when the install script wrote them. `--pep` (or `LIVE_PEP=1`) also mounts `pep-key.pem`, runs central and then local (`WSFED_CONFIG=demo/wsfed.pep-local.json`), and puts `pep.central` and `pep.local` in the result. It needs an iya-sts image with #2026–#2028. The script then signs in, and requires a credential-change event and a session-revoked event on `GET /live-status`. The second event ends the local session. iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id. The CAEP session-revoked subject names the sign-on session, so the index lookup finds nobody. The demo's event handler then ends the local sessions whose person (`nameidentifier`) or email is the event subject's user, and no other session: everybody else signed in stays signed in. The script does not bind port 3000, 8081 or 18481-18495 (defaults: `LIVE_STS_PORT=18553`, `LIVE_DEMO_PORT=18653`), passes secrets to docker as `-e NAME` only, logs each sign-in request by a fixed label rather than its URL, and does not run Java or Maven on the host. Key generation runs inside the demo image. The nightly workflow, cron `51 6 * * *` plus a manual run, runs the unit suite and this script. It does not run the two scripts below.
 

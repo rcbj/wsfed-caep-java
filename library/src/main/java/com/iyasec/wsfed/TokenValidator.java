@@ -25,7 +25,12 @@ public final class TokenValidator {
         public String replyUrl;
         public String idpEntityId;
         public List<X509Certificate> idpCertificates;
+        /** A JDK decryption key (RSA or EC); {@link #decryption} wins when both are set. */
         public PrivateKey decryptionKey;
+        /** The decryption key (RSA, EC or ML-KEM). */
+        public XmlEncryption.DecryptionKey decryption;
+        /** Whether AES-CBC content is accepted. */
+        public boolean allowCbcDecryption;
         public long clockSkewMs = 60_000;
         public boolean wantAssertionsEncrypted;
         public MemoryReplayCache replayCache;
@@ -33,6 +38,11 @@ public final class TokenValidator {
     }
 
     private TokenValidator() {}
+
+    private static String decrypt(Element encrypted, Context ctx) {
+        XmlEncryption.DecryptionKey key = ctx.decryption != null ? ctx.decryption : XmlEncryption.DecryptionKey.of(ctx.decryptionKey);
+        return XmlEncryption.decryptElement(encrypted, key, ctx.allowCbcDecryption);
+    }
 
     public static WsFedLogin validate(String wresult, Context ctx) {
         Instant now = ctx.now == null ? Instant.now() : ctx.now;
@@ -76,11 +86,11 @@ public final class TokenValidator {
             if (ctx.wantAssertionsEncrypted) invalid("the assertion is not encrypted, and wantAssertionsEncrypted is on");
             assertion = token;
         } else if (Xmls.is(token, Xmls.SAML, "EncryptedAssertion") || Xmls.is(token, Xmls.XENC, "EncryptedData")) {
-            if (ctx.decryptionKey == null) {
+            if (ctx.decryptionKey == null && ctx.decryption == null) {
                 throw new WsFedError("decryption", "the assertion is encrypted, and this relying party has no privateKey to decrypt it with");
             }
             encrypted = true;
-            String assertionXml = XmlEncryption.decryptElement(token, ctx.decryptionKey);
+            String assertionXml = decrypt(token, ctx);
             Element decrypted = Xmls.parse(assertionXml, "the decrypted assertion").getDocumentElement();
             Xmls.assertUniqueIds(decrypted);
             if (Xmls.is(decrypted, Xmls.SAML1, "Assertion")) {
@@ -115,10 +125,10 @@ public final class TokenValidator {
         Element nameId = Xmls.child(subject, Xmls.SAML, "NameID");
         Element encryptedId = Xmls.child(subject, Xmls.SAML, "EncryptedID");
         if (nameId == null && encryptedId != null) {
-            if (ctx.decryptionKey == null) {
+            if (ctx.decryptionKey == null && ctx.decryption == null) {
                 throw new WsFedError("decryption", "the NameID is encrypted, and this relying party has no privateKey to decrypt it with");
             }
-            nameId = Xmls.parse(XmlEncryption.decryptElement(encryptedId, ctx.decryptionKey), "the decrypted NameID").getDocumentElement();
+            nameId = Xmls.parse(decrypt(encryptedId, ctx), "the decrypted NameID").getDocumentElement();
             if (!Xmls.is(nameId, Xmls.SAML, "NameID")) invalid("the EncryptedID does not hold a NameID");
         }
         if (nameId == null || Xmls.text(nameId).isEmpty()) invalid("the assertion's Subject has no NameID");
@@ -184,10 +194,10 @@ public final class TokenValidator {
         for (Element statement : Xmls.children(assertion, Xmls.SAML, "AttributeStatement")) {
             List<Element> decrypted = new ArrayList<>();
             for (Element encryptedAttr : Xmls.children(statement, Xmls.SAML, "EncryptedAttribute")) {
-                if (ctx.decryptionKey == null) {
+                if (ctx.decryptionKey == null && ctx.decryption == null) {
                     throw new WsFedError("decryption", "an attribute is encrypted, and this relying party has no privateKey to decrypt it with");
                 }
-                Element element = Xmls.parse(XmlEncryption.decryptElement(encryptedAttr, ctx.decryptionKey), "the decrypted attribute").getDocumentElement();
+                Element element = Xmls.parse(decrypt(encryptedAttr, ctx), "the decrypted attribute").getDocumentElement();
                 if (!Xmls.is(element, Xmls.SAML, "Attribute")) invalid("an EncryptedAttribute does not hold an Attribute");
                 decrypted.add(element);
             }

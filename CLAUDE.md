@@ -11,7 +11,7 @@ Java port of the server-side WS-Federation relying party. Bytecode is 17. The ru
 
 `RelyingParty.fromFile("wsfed.json")`, then `login` and `handleReply`. JSON keys are the Node keys. Methods are the TypeScript camelCase names: `fromFile`, `login`, `handleReply`, `resolveConfig`, `readConfigFile`.
 
-The party accepts SAML 2.0 assertions with bearer confirmation `urn:oasis:names:tc:SAML:2.0:cm:bearer`. It reads IdP metadata, writes RP metadata, verifies XML signatures (rsa-sha256 is `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`), decrypts encrypted elements, and caches assertion ids. Status success is `urn:oasis:names:tc:SAML:2.0:status:Success`. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`. `com.iyasec.wsfed.Cli` `generate-keys` writes a self-signed RSA key pair.
+The party accepts SAML 2.0 assertions with bearer confirmation `urn:oasis:names:tc:SAML:2.0:cm:bearer`. It reads IdP metadata, writes RP metadata, verifies XML signatures (every method is in README.md, Signature algorithms), decrypts encrypted elements, and caches assertion ids. Status success is `urn:oasis:names:tc:SAML:2.0:status:Success`. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`. `com.iyasec.wsfed.Cli` `generate-keys` writes a self-signed RSA key pair.
 
 ## signals
 
@@ -33,6 +33,12 @@ iya-sts#1206. `com.iyasec:iya-pep:0.1.0` is an optional dependency (`<optional>t
 - The demo answers `GET /attribute-protected` (`read` / `attribute-protected` / `attr1`) and `/orders/{id}` (`read` on GET, `write` otherwise, type `order`) with that status. No sign-in is 401, heading Sign in, asked before the PEP. A Permit on an order is heading Order plus the id; a Permit on the attribute page is Allowed. A Deny is Not allowed and, on the attribute page, "The PEP denied it". Unavailable is No decision and "could not decide". The signed-in name, the user menu and `/live-status`'s `subject` are a `username` claim, else `upn`, else `name`, else `preferred_username`, else the NameID. `/login?prompt=login` sends `wfresh=0`. `GET /live-status` includes the PEP status under `pep`. `GET /pep-status` is that status as JSON.
 
 `docs/remote-pep.md` is the user guide.
+
+## Signature algorithms
+
+README.md, [Signature algorithms](docs/algorithms.md#signature-algorithms), is the one list of what is verified (every JWS `alg` and XML SignatureMethod URI, certificate key types, the notes); keep it equal to `JwsAlgorithms.ASYMMETRIC` and `XmlSignature.SIGNATURES` and do not write a second list here. `SignatureVectorsTest` and `XmlSignatureVectorsTest` hold it: they run the iya-sts interop vectors in `library/src/test/resources/sig-interop-vectors` (data only; regenerate with sig-interop-vectors/generate.mjs) and fail when an allow-listed algorithm has no passing vector. The key must fit the algorithm (`JwsAlgorithms.keyFits`). Bouncy Castle is used through its lightweight API, no provider registered, because bytecode is 17. A Reference without a canonicalization Transform is inclusive C14N 1.0; do not "fix" iya-sts's ECDSA assertions (rcbj/iya-sts#2692) by assuming exclusive. Never read or copy iya-sts source (BUSL-1.1); the vectors and its SPEC.md are enough.
+
+The same README section's `### Signed by the library` (WS-Federation signs nothing; only `X509Material`'s self-signed certificate) and the README's [Encryption algorithms](docs/algorithms.md#encryption-algorithms) section (RSA-OAEP with independent digest and MGF1 hash, ECDH-ES, ML-KEM with HKDF; GCM, CBC only with `allowCbcDecryption`; one `XmlEncryption.FAILED` error; RSA 2048 minimum; what `IdpMetadata.writeRp` advertises, exactly what is accepted for the key type) are read from the code: change them with `XmlEncryption`, `KeyParams`, `Config`, `TokenValidator` or `IdpMetadata`. `XmlEncryptionTest` holds them with iya-sts's XML Encryption vectors in `library/src/test/resources/outbound-vectors/xmlenc` (data only; `TestXmlEnc` is a test-only encryptor). Write the crypto from the specs and sig-interop-vectors/OUTBOUND_SPEC.md, never from iya-sts source.
 
 ## Errors
 

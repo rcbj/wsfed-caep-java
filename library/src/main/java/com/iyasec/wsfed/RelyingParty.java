@@ -154,7 +154,8 @@ public final class RelyingParty {
     }
 
     public String metadata() {
-        return IdpMetadata.writeRp(config.realm, config.replyUrl, config.certificate);
+        return IdpMetadata.writeRp(config.realm, config.replyUrl, config.certificate,
+            config.decryptionKey == null ? null : config.decryptionKey.type(), config.allowCbcDecryption);
     }
 
     public static final class LoginRequest {
@@ -251,6 +252,8 @@ public final class RelyingParty {
         ctx.idpEntityId = provider.entityId;
         ctx.idpCertificates = provider.signingCertificates;
         ctx.decryptionKey = config.privateKey;
+        ctx.decryption = config.decryptionKey;
+        ctx.allowCbcDecryption = config.allowCbcDecryption;
         ctx.clockSkewMs = config.clockSkewMs;
         ctx.wantAssertionsEncrypted = config.wantAssertionsEncrypted;
         ctx.replayCache = replayCache;

@@ -20,7 +20,12 @@ public final class Resolved {
     public boolean allowUnsolicited;
     public boolean requestTokenType = true;
     public Boolean signals;
+    /** The JDK form of {@link #decryptionKey} (RSA or EC), for mutual TLS; null for an ML-KEM key. */
     public PrivateKey privateKey;
+    /** The key that decrypts tokens, NameIDs and attributes ({@code privateKey}: RSA, EC or ML-KEM), or null. */
+    public XmlEncryption.DecryptionKey decryptionKey;
+    /** Whether AES-CBC encrypted content is accepted (off by default: it has no integrity of its own). */
+    public boolean allowCbcDecryption;
     public X509Certificate certificate;
     public String idpCa;
     public String idpEntityId;

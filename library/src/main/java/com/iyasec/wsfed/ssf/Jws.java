@@ -5,28 +5,18 @@ package com.iyasec.wsfed.ssf;
 
 import com.iyasec.wsfed.Caught;
 import com.iyasec.wsfed.Json;
+import com.iyasec.wsfed.JwsAlgorithms;
 import com.iyasec.wsfed.WsFedError;
-import com.nimbusds.jose.JWSAlgorithm;
-import com.nimbusds.jose.crypto.ECDSAVerifier;
-import com.nimbusds.jose.crypto.Ed25519Verifier;
-import com.nimbusds.jose.crypto.RSASSAVerifier;
-import com.nimbusds.jose.jwk.ECKey;
-import com.nimbusds.jose.jwk.JWK;
-import com.nimbusds.jose.jwk.OctetKeyPair;
-import com.nimbusds.jose.jwk.RSAKey;
-import com.nimbusds.jwt.SignedJWT;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /** Verify a Security Event Token (compact JWS). none and HMAC are refused. */
 public final class Jws {
-    public static final List<String> SUPPORTED = List.of(
-            "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519");
-    private static final Set<String> RSA = Set.of("RS256", "RS384", "RS512", "PS256", "PS384", "PS512");
-    private static final Set<String> EC = Set.of("ES256", "ES384", "ES512");
-    private static final Set<String> OKP = Set.of("EdDSA", "Ed25519");
+    /** Every algorithm a Security Event Token may be signed with (JwsAlgorithms.ASYMMETRIC). */
+    public static final List<String> SUPPORTED = JwsAlgorithms.ASYMMETRIC;
 
     public static final class Verified {
         public final Map<String, Object> header;
@@ -40,70 +30,63 @@ public final class Jws {
 
     private Jws() {}
 
-    private static String pad(String value) {
-        int mod = value.length() % 4;
-        if (mod == 0) return value;
-        return value + "=".repeat(4 - mod);
+    public static Verified verify(String token, List<Map<String, Object>> keys) {
+        String[] parts = token == null ? new String[0] : token.split("\\.", -1);
+        if (parts.length != 3 || parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) {
+            throw new WsFedError("signature", "the SET is not a compact JWS");
+        }
+        Map<String, Object> header = object(parts[0], "header");
+        Map<String, Object> payload = object(parts[1], "payload");
+        String name = header.get("alg") == null ? "" : String.valueOf(header.get("alg"));
+        String kty = JwsAlgorithms.keyType(name);
+        if (kty == null) {
+            throw new WsFedError("signature", "the SET is signed with " + (name.isEmpty() ? "(no alg)" : name)
+                    + ", which this receiver does not verify (" + String.join(", ", SUPPORTED) + ")");
+        }
+        if (header.get("crit") != null) {
+            throw new WsFedError("signature", "the SET's header has a crit member this receiver does not understand");
+        }
+        String kid = header.get("kid") instanceof String text ? text : null;
+        List<Map<String, Object>> candidates = new ArrayList<>();
+        for (Map<String, Object> key : keys) {
+            if (kid != null && !kid.equals(key.get("kid"))) continue;
+            if (!JwsAlgorithms.keyFits(key, name)) continue;
+            if (key.get("use") != null && !key.get("use").equals("sig")) continue;
+            if (key.get("alg") != null && !key.get("alg").equals(name)) continue;
+            candidates.add(key);
+        }
+        if (candidates.isEmpty()) {
+            throw new WsFedError("signature", "the transmitter publishes no " + kty + " signing key" + (kid == null ? "" : " with kid " + kid));
+        }
+        byte[] signature = b64(parts[2], "signature");
+        byte[] input = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII);
+        for (Map<String, Object> jwk : candidates) {
+            if (JwsAlgorithms.verify(jwk, name, input, signature)) return new Verified(header, payload);
+        }
+        throw new WsFedError("signature", "the SET's signature does not verify against the transmitter's keys");
     }
 
-    public static Verified verify(String token, List<Map<String, Object>> keys) {
+    private static Map<String, Object> object(String part, String what) {
+        Map<String, Object> out;
         try {
-            String[] parts = token == null ? new String[0] : token.split("\\.");
-            if (parts.length != 3) throw new WsFedError("signature", "the SET is not a compact JWS");
-            Object headerJson = Json.parse(new String(java.util.Base64.getUrlDecoder().decode(pad(parts[0])), java.nio.charset.StandardCharsets.UTF_8));
-            Map<String, Object> headerMap = Json.object(headerJson);
-            if (headerMap == null) throw new WsFedError("signature", "the SET's header or payload is not a JSON object");
-            String name = headerMap.get("alg") == null ? "" : String.valueOf(headerMap.get("alg"));
-            if (!SUPPORTED.contains(name)) {
-                throw new WsFedError("signature", "the SET is signed with " + (name.isEmpty() ? "(no alg)" : name)
-                        + ", which this receiver does not verify (" + String.join(", ", SUPPORTED) + ")");
-            }
-            SignedJWT jwt = SignedJWT.parse(token);
-            if (jwt.getHeader().getCriticalParams() != null && !jwt.getHeader().getCriticalParams().isEmpty()) {
-                throw new WsFedError("signature", "the SET's header has a crit member this receiver does not understand");
-            }
-            String kid = jwt.getHeader().getKeyID();
-            String kty = RSA.contains(name) ? "RSA" : EC.contains(name) ? "EC" : "OKP";
-            List<Map<String, Object>> candidates = new ArrayList<>();
-            for (Map<String, Object> key : keys) {
-                if (kid != null && !kid.equals(key.get("kid"))) continue;
-                if (!kty.equals(key.get("kty"))) continue;
-                if (key.get("use") != null && !key.get("use").equals("sig")) continue;
-                if (key.get("alg") != null && !key.get("alg").equals(name)) continue;
-                candidates.add(key);
-            }
-            if (candidates.isEmpty()) {
-                throw new WsFedError("signature", "the transmitter publishes no " + kty + " signing key" + (kid == null ? "" : " with kid " + kid));
-            }
-            for (Map<String, Object> jwk : candidates) {
-                try {
-                    JWK parsed = JWK.parse(Json.stringify(jwk));
-                    boolean ok;
-                    if (parsed instanceof RSAKey rsa) ok = jwt.verify(new RSASSAVerifier(rsa));
-                    else if (parsed instanceof ECKey ec) ok = jwt.verify(new ECDSAVerifier(ec));
-                    else if (parsed instanceof OctetKeyPair okp) ok = jwt.verify(new Ed25519Verifier(okp));
-                    else ok = false;
-                    if (!ok) continue;
-                    Object header = Json.parse(jwt.getHeader().toString());
-                    Object payload = Json.parse(jwt.getPayload().toString());
-                    Map<String, Object> verifiedHeader = Json.object(header);
-                    Map<String, Object> payloadMap = Json.object(payload);
-                    if (verifiedHeader == null || payloadMap == null) {
-                        throw new WsFedError("signature", "the SET's header or payload is not a JSON object");
-                    }
-                    return new Verified(verifiedHeader, payloadMap);
-                } catch (WsFedError err) {
-                    throw err;
-                } catch (Exception ignored) {
-                    // try the next published key
-                }
-            }
-            throw new WsFedError("signature", "the SET's signature does not verify against the transmitter's keys");
+            out = Json.object(Json.parse(new String(b64(part, what), StandardCharsets.UTF_8)));
         } catch (WsFedError err) {
             throw err;
         } catch (Exception err) {
             Caught.error(err);
-            throw new WsFedError("signature", "the SET is not a compact JWS", err);
+            throw new WsFedError("signature", "the SET's header or payload is not JSON", err);
+        }
+        if (out == null) throw new WsFedError("signature", "the SET's header or payload is not a JSON object");
+        return out;
+    }
+
+    private static byte[] b64(String value, String what) {
+        if (!value.matches("[A-Za-z0-9_-]*")) throw new WsFedError("signature", "the SET's " + what + " is not base64url");
+        try {
+            return Base64.getUrlDecoder().decode(value);
+        } catch (IllegalArgumentException err) {
+            Caught.error(err);
+            throw new WsFedError("signature", "the SET's " + what + " is not base64url", err);
         }
     }
 }
