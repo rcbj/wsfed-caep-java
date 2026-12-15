@@ -138,7 +138,7 @@ class ConcurrencyDemoServerTest {
                         if (other != u) assertTrue(!page.contains("user-" + round + "-" + other + "<"), "browser " + u + " sees user " + other);
                     }
                 }
-                HttpURLConnection logout = open(base, "POST", "/logout", "", "sid=" + sids.get(0));
+                HttpURLConnection logout = open(base, "POST", "/logout", "", "wsfed_caep_java_sid=" + sids.get(0));
                 assertEquals(303, logout.getResponseCode());
                 assertTrue(home(base, sids.get(0)).contains("Sign in with WS-Federation"), "browser 0 signed out");
                 for (int u = 1; u < users; u++) {
@@ -156,7 +156,7 @@ class ConcurrencyDemoServerTest {
         HttpURLConnection login = open(base, "GET", "/login", null, null);
         assertEquals(302, login.getResponseCode());
         Map<String, String> params = query(URI.create(login.getHeaderField("Location")).getRawQuery());
-        String pending = cookie(login, "wsfed_pending");
+        String pending = cookie(login, "wsfed_caep_java_pending");
         StubIdp.Options options = new StubIdp.Options();
         options.nameId = name;
         options.person = "urn:uuid:" + name;
@@ -164,13 +164,13 @@ class ConcurrencyDemoServerTest {
         String wresult = StubIdp.wresult(StubIdp.signedAssertion(options).xml, "2005", null, null, 3_600_000);
         String form = "wa=wsignin1.0&wresult=" + URLEncoder.encode(wresult, StandardCharsets.UTF_8)
                 + "&wctx=" + URLEncoder.encode(params.get("wctx"), StandardCharsets.UTF_8);
-        HttpURLConnection reply = open(base, "POST", "/wsfed", form, "wsfed_pending=" + pending);
+        HttpURLConnection reply = open(base, "POST", "/wsfed", form, "wsfed_caep_java_pending=" + pending);
         assertEquals(303, reply.getResponseCode());
-        return cookie(reply, "sid");
+        return cookie(reply, "wsfed_caep_java_sid");
     }
 
     private static String home(String base, String sid) throws Exception {
-        HttpURLConnection conn = open(base, "GET", "/", null, "sid=" + sid);
+        HttpURLConnection conn = open(base, "GET", "/", null, "wsfed_caep_java_sid=" + sid);
         assertEquals(200, conn.getResponseCode());
         return new String(conn.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
     }

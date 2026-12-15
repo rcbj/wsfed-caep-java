@@ -235,18 +235,18 @@ class DemoFlowTest {
         String signIn(String user) throws Exception {
             Page login = call("GET", "/login", null);
             assertEquals(302, login.status, login.body);
-            String pending = login.cookie("wsfed_pending");
+            String pending = login.cookie("wsfed_caep_java_pending");
             Map<String, String> params = form(URI.create(login.header("location")).getRawQuery());
             StubIdp.Options options = new StubIdp.Options();
             options.extraAttributes = "<saml:Attribute Name=\"" + EmbeddedPep.NAME_CLAIM + "\"><saml:AttributeValue>" + user + "</saml:AttributeValue></saml:Attribute>";
             String token = StubIdp.signedAssertion(options).xml;
             String form = "wa=wsignin1.0&wresult=" + URLEncoder.encode(StubIdp.wresult(token, "2005", null, null, 3_600_000), StandardCharsets.UTF_8)
                     + "&wctx=" + URLEncoder.encode(params.get("wctx"), StandardCharsets.UTF_8);
-            Page done = call("POST", "/wsfed", "wsfed_pending=" + pending, form);
+            Page done = call("POST", "/wsfed", "wsfed_caep_java_pending=" + pending, form);
             assertEquals(303, done.status, done.body);
-            String sid = done.cookie("sid");
+            String sid = done.cookie("wsfed_caep_java_sid");
             assertTrue(sid != null && !sid.isEmpty(), "the session cookie is set");
-            return "sid=" + sid;
+            return "wsfed_caep_java_sid=" + sid;
         }
 
         void waitReady() throws Exception {
