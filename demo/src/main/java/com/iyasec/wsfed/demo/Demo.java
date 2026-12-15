@@ -47,7 +47,7 @@ import javax.crypto.spec.SecretKeySpec;
  * is not an explicit public URL.
  */
 public final class Demo {
-    /** How long a sign-in request's wsfed_pending cookie lives. */
+    /** How long a sign-in request's wsfed_caep_java_pending cookie lives. */
     private static final int PENDING_SECONDS = 600;
     private static final byte[] GIF = Base64.getDecoder().decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
 
@@ -97,7 +97,7 @@ public final class Demo {
             URI url = URI.create(target.startsWith("http") ? target : "http://localhost" + (target.startsWith("/") ? target : "/" + target));
             String path = url.getRawPath() == null || url.getRawPath().isEmpty() ? "/" : url.getRawPath();
             Map<String, String> cookies = cookies(headers == null ? null : headers.get("cookie"));
-            String sid = unsign(cookies.get("sid"));
+            String sid = unsign(cookies.get("wsfed_caep_java_sid"));
             method = method == null ? "" : method.toUpperCase();
             if ("/healthz".equals(path) && "GET".equals(method)) return text(200, "text/plain", "ok");
             if ("/live-status".equals(path) && "GET".equals(method)) return liveStatus(sid);
@@ -117,11 +117,11 @@ public final class Demo {
                 if (sid != null) end(sid);
                 return new Result(200, List.of(
                         new String[] {"content-type", "image/gif"},
-                        new String[] {"set-cookie", "sid=; Path=/; HttpOnly; Max-Age=0" + secure}), GIF);
+                        new String[] {"set-cookie", "wsfed_caep_java_sid=; Path=/; HttpOnly; Max-Age=0" + secure}), GIF);
             }
             if (path.equals(replyPath) && "POST".equals(method)) {
                 try {
-                    String requestId = unsign(cookies.get("wsfed_pending"));
+                    String requestId = unsign(cookies.get("wsfed_caep_java_pending"));
                     WsFedLogin who = rp.handleReply(Map.of(
                             "method", "POST",
                             "url", target,
@@ -147,7 +147,7 @@ public final class Demo {
                     return new Result(303, List.of(
                             new String[] {"location", next},
                             new String[] {"set-cookie", pending("", 0)},
-                            new String[] {"set-cookie", "sid=" + sign(sessionId) + "; Path=/; HttpOnly; SameSite=Lax" + secure}), new byte[0]);
+                            new String[] {"set-cookie", "wsfed_caep_java_sid=" + sign(sessionId) + "; Path=/; HttpOnly; SameSite=Lax" + secure}), new byte[0]);
                 } catch (Exception err) {
                     Caught.error(err);
                     return text(400, "text/plain", "Sign-in failed.");
@@ -159,7 +159,7 @@ public final class Demo {
                 String origin = reply.getScheme() + "://" + reply.getRawAuthority() + "/";
                 return new Result(303, List.of(
                         new String[] {"location", rp.logout(origin)},
-                        new String[] {"set-cookie", "sid=; Path=/; HttpOnly; Max-Age=0" + secure}), new byte[0]);
+                        new String[] {"set-cookie", "wsfed_caep_java_sid=; Path=/; HttpOnly; Max-Age=0" + secure}), new byte[0]);
             }
             if ("/FederationMetadata/2007-06/FederationMetadata.xml".equals(path) && "GET".equals(method)) {
                 return text(200, "application/samlmetadata+xml", rp.metadata());
@@ -215,7 +215,7 @@ public final class Demo {
 
         /**
          * Marks a sign-in request as answered. True for the first caller only.
-         * An entry is kept as long as the request's wsfed_pending cookie lives.
+         * An entry is kept as long as the request's wsfed_caep_java_pending cookie lives.
          */
         private boolean spend(String requestId) {
             long now = System.currentTimeMillis();
@@ -361,7 +361,7 @@ public final class Demo {
         }
 
         private String pending(String value, int age) {
-            return "wsfed_pending=" + value + "; Path=" + replyPath + "; HttpOnly; SameSite=None" + (secure.isEmpty() ? "; Secure" : secure) + "; Max-Age=" + age;
+            return "wsfed_caep_java_pending=" + value + "; Path=" + replyPath + "; HttpOnly; SameSite=None" + (secure.isEmpty() ? "; Secure" : secure) + "; Max-Age=" + age;
         }
 
         private String sign(String value) {

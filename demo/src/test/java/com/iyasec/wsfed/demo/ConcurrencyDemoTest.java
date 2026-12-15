@@ -148,14 +148,14 @@ class ConcurrencyDemoTest {
                 for (String form : replies) {
                     futures.add(pool.submit(() -> {
                         barrier.await();
-                        return app.handle("POST", "/wsfed", Map.of("cookie", "wsfed_pending=" + request[0]), form.getBytes(StandardCharsets.UTF_8));
+                        return app.handle("POST", "/wsfed", Map.of("cookie", "wsfed_caep_java_pending=" + request[0]), form.getBytes(StandardCharsets.UTF_8));
                     }));
                 }
                 int withSid = 0;
                 for (Future<Demo.Result> future : futures) {
                     Demo.Result result = future.get();
                     assertEquals(303, result.status, "round " + round);
-                    if (cookie(result, "sid") != null) withSid++;
+                    if (cookie(result, "wsfed_caep_java_sid") != null) withSid++;
                 }
                 assertEquals(1, withSid, "sid cookies set in round " + round);
                 assertEquals(round + 1, app.sessions.size(), "sessions after round " + round);
@@ -176,12 +176,12 @@ class ConcurrencyDemoTest {
         Demo.App app = new Demo.App(rp(), receiver);
         try {
             String[] first = login(app);
-            String sid = cookie(app.handle("POST", "/wsfed", Map.of("cookie", "wsfed_pending=" + first[0]), reply(first[1], "first").getBytes(StandardCharsets.UTF_8)), "sid");
+            String sid = cookie(app.handle("POST", "/wsfed", Map.of("cookie", "wsfed_caep_java_pending=" + first[0]), reply(first[1], "first").getBytes(StandardCharsets.UTF_8)), "wsfed_caep_java_sid");
             String oldId = sid.substring(0, sid.lastIndexOf('.'));
             assertTrue(receiver.isTracked(oldId));
             String[] again = login(app);
-            Demo.Result second = app.handle("POST", "/wsfed", Map.of("cookie", "sid=" + sid + "; wsfed_pending=" + again[0]), reply(again[1], "second").getBytes(StandardCharsets.UTF_8));
-            String newSid = cookie(second, "sid");
+            Demo.Result second = app.handle("POST", "/wsfed", Map.of("cookie", "wsfed_caep_java_sid=" + sid + "; wsfed_caep_java_pending=" + again[0]), reply(again[1], "second").getBytes(StandardCharsets.UTF_8));
+            String newSid = cookie(second, "wsfed_caep_java_sid");
             assertEquals(1, app.sessions.size());
             assertFalse(app.sessions.containsKey(oldId), "the replaced session is ended");
             assertFalse(receiver.isTracked(oldId), "the replaced session is untracked");
@@ -200,7 +200,7 @@ class ConcurrencyDemoTest {
         for (String part : java.net.URI.create(location).getRawQuery().split("&")) {
             if (part.startsWith("wctx=")) wctx = java.net.URLDecoder.decode(part.substring(5), StandardCharsets.UTF_8);
         }
-        return new String[] {cookie(result, "wsfed_pending"), wctx};
+        return new String[] {cookie(result, "wsfed_caep_java_pending"), wctx};
     }
 
     private static String reply(String wctx, String person) {
