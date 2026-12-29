@@ -3,19 +3,41 @@
 
 package com.iyasec.wsfed.ssf;
 
+import com.iyasec.wsfed.CacheKeyProvider;
+import com.iyasec.wsfed.CacheSeal;
+import com.iyasec.wsfed.CacheStore;
+import com.iyasec.wsfed.Caught;
+import com.iyasec.wsfed.Json;
+import com.iyasec.wsfed.MemoryCacheStore;
+import com.iyasec.wsfed.Resolved;
+import com.iyasec.wsfed.WsFedError;
 import com.iyasec.wsfed.WsFedLogin;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Iterator;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-import java.util.function.Predicate;
 
 /**
  * Which local sessions belong to which person and which identity-provider
- * session. Thread-safe: every method holds the index's lock, so sign-ins,
- * sign-outs and the Shared Signals poll thread may use one index at once.
+ * session (docs/token-cache.md).
+ *
+ * <p>Every entry is kept in a {@link CacheStore} under a slot (HMAC-SHA-256 of
+ * the local session id, the person, the address or the identity-provider
+ * session under the provider's index key), never under the value itself, and
+ * every value is a sealed envelope. The default store is this process's
+ * memory with a random key made when the index is built; an application that
+ * runs several processes gives every one the same shared store and key
+ * provider, so a Shared Signals event received by one removes the session for
+ * all.
+ *
+ * <p>An entry is forgotten when the assertion's session ends
+ * ({@code SessionNotOnOrAfter}), when it has not been used for the idle
+ * timeout, or when it is older than the absolute lifetime, all checked when
+ * it is read; no timer runs. {@link #active} is what marks it used.
  */
 public final class SessionIndex {
     public static final String DEFAULT_SUBJECT_ATTRIBUTE = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier";
@@ -24,6 +46,18 @@ public final class SessionIndex {
             "mail",
             "email",
             "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress");
+    /** The namespace of the local session entries. */
+    public static final String NAMESPACE = "wsfed-session";
+    /** The default idle timeout, 24 hours. */
+    public static final long DEFAULT_IDLE_TIMEOUT_MS = 86_400_000L;
+    /** The default absolute lifetime, 30 days. */
+    public static final long DEFAULT_ABSOLUTE_LIFETIME_MS = 2_592_000_000L;
+    private static final long TOUCH_EVERY_MS = 60_000L;
+    private static final Map<String, String> BY = Map.of(
+            "person", NAMESPACE + "/person",
+            "email", NAMESPACE + "/email",
+            "idpSession", NAMESPACE + "/idp-session");
+    private static final System.Logger LOG = System.getLogger(SessionIndex.class.getName());
 
     public static final class Session {
         public String localId;
@@ -31,74 +65,384 @@ public final class SessionIndex {
         public String email;
         public String idpSession;
         public Instant expiresAt;
+
+        @Override
+        public String toString() {
+            return "Session[localId=<redacted>, person=<redacted>, email=<redacted>, idpSession=<redacted>, expiresAt="
+                    + expiresAt + "]";
+        }
     }
 
-    private final int max;
-    private final Map<String, Session> sessions = new LinkedHashMap<>();
+    /** How an index is built. Every field may be left as it is. */
+    public static final class Options {
+        /** The store; null is this process's memory. */
+        public CacheStore store;
+        /**
+         * The keys entries are sealed with; null with no store is a random
+         * key, null with an application store keeps plaintext (one warning).
+         */
+        public CacheKeyProvider keys;
+        /** Forget an entry not used for this long; 0 is off. */
+        public long idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS;
+        /** Forget an entry this long after it was made; 0 is off. */
+        public long absoluteLifetimeMs = DEFAULT_ABSOLUTE_LIFETIME_MS;
+        /** The most sessions the default memory store holds. */
+        public int max = 100_000;
+
+        /**
+         * The lifetimes from the relying party's configuration
+         * ({@code tokenCache.idleTimeoutSec}, {@code tokenCache.absoluteLifetimeSec}).
+         *
+         * @param config the resolved configuration
+         * @return options with those lifetimes and every other field as default
+         */
+        public static Options from(Resolved config) {
+            Options out = new Options();
+            if (config != null) {
+                out.idleTimeoutMs = config.tokenCacheIdleTimeoutSec * 1000L;
+                out.absoluteLifetimeMs = config.tokenCacheAbsoluteLifetimeSec * 1000L;
+            }
+            return out;
+        }
+
+        @Override
+        public String toString() {
+            return "SessionIndex.Options[store=" + store + ", keys=<redacted>, idleTimeoutMs=" + idleTimeoutMs
+                    + ", absoluteLifetimeMs=" + absoluteLifetimeMs + ", max=" + max + "]";
+        }
+    }
+
+    /** One local session as the store holds it. */
+    private static final class Rec {
+        String raw;
+        String slot;
+        String localId;
+        String person;
+        String email;
+        String idpSession;
+        long expiresAt;
+        long createdAt;
+        long lastUsedAt;
+
+        String value(String by) {
+            return switch (by) {
+                case "person" -> person;
+                case "email" -> email;
+                default -> idpSession;
+            };
+        }
+    }
+
+    /** The local session entries. */
+    private final CacheStore store;
+    /** The person, address and identity-provider session lists; the same store unless it is the default. */
+    private final CacheStore lists;
+    private final CacheKeyProvider keys;
+    private final long idleTimeoutMs;
+    private final long absoluteLifetimeMs;
 
     public SessionIndex() {
         this(100_000);
     }
 
     public SessionIndex(int max) {
-        this.max = max;
+        this(withMax(max));
     }
 
-    public synchronized void add(Session session) {
-        if (sessions.size() >= max && !sessions.containsKey(session.localId)) {
-            Instant now = Instant.now();
-            Iterator<Map.Entry<String, Session>> it = sessions.entrySet().iterator();
-            while (it.hasNext()) {
-                Instant expires = it.next().getValue().expiresAt;
-                if (expires != null && !expires.isAfter(now)) it.remove();
-            }
-            while (sessions.size() >= max) sessions.remove(sessions.keySet().iterator().next());
+    public SessionIndex(Options options) {
+        Options opts = options == null ? new Options() : options;
+        if (opts.idleTimeoutMs < 0 || opts.absoluteLifetimeMs < 0) {
+            throw new WsFedError("config", "the session index's lifetimes are 0 (off) or more");
         }
-        Session stored = session;
-        if (stored.email != null) stored.email = stored.email.toLowerCase();
-        sessions.put(session.localId, stored);
+        if (opts.store == null) {
+            // The bound counts sessions; the lists get room for three per session.
+            int max = Math.max(1, opts.max);
+            this.store = new MemoryCacheStore(max, MemoryCacheStore.WhenFull.EVICT_OLDEST);
+            this.lists = new MemoryCacheStore((int) Math.min(Integer.MAX_VALUE, max * 3L), MemoryCacheStore.WhenFull.EVICT_OLDEST);
+            this.keys = opts.keys == null ? CacheKeyProvider.random() : opts.keys;
+        } else {
+            this.store = opts.store;
+            this.lists = opts.store;
+            this.keys = opts.keys;
+            if (opts.keys == null) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "the session index's store has no CacheKeyProvider: its entries are kept in plaintext; "
+                                + "set SessionIndex.Options.keys");
+            }
+        }
+        this.idleTimeoutMs = opts.idleTimeoutMs;
+        this.absoluteLifetimeMs = opts.absoluteLifetimeMs;
     }
 
-    public synchronized void remove(String localId) {
-        sessions.remove(localId);
+    private static Options withMax(int max) {
+        Options out = new Options();
+        out.max = max;
+        return out;
     }
 
-    /** Removes the session and returns it, or null when it was not tracked. */
-    public synchronized Session take(String localId) {
-        return sessions.remove(localId);
+    public void add(Session session) {
+        if (session == null || session.localId == null) return;
+        if (session.email != null) session.email = session.email.toLowerCase(Locale.ROOT);
+        remove(session.localId);
+        long now = System.currentTimeMillis();
+        Rec rec = new Rec();
+        rec.localId = session.localId;
+        rec.person = session.person;
+        rec.email = session.email;
+        rec.idpSession = session.idpSession;
+        rec.expiresAt = session.expiresAt == null ? 0 : session.expiresAt.toEpochMilli();
+        rec.createdAt = now;
+        rec.lastUsedAt = now;
+        rec.slot = CacheSeal.slot(keys, NAMESPACE, rec.localId);
+        store.put(rec.slot, encode(NAMESPACE, rec.slot, record(rec)), hint(rec));
+        for (String by : BY.keySet()) {
+            String value = rec.value(by);
+            if (value != null) member(by, value, rec.localId, true);
+        }
     }
 
-    /** Tracked, and not past its expiry. An expired session is dropped. */
+    public void remove(String localId) {
+        take(localId);
+    }
+
+    /** Removes the session and returns it, or null when it was not tracked (or did not open). */
+    public Session take(String localId) {
+        if (localId == null) return null;
+        String slot = CacheSeal.slot(keys, NAMESPACE, localId);
+        while (true) {
+            String raw = store.get(slot);
+            if (raw == null) return null;
+            Rec rec = decode(slot, raw);
+            if (!store.compareAndSet(slot, raw, null)) continue;
+            if (rec == null || !localId.equals(rec.localId)) return null;
+            unlist(rec);
+            Session out = new Session();
+            out.localId = rec.localId;
+            out.person = rec.person;
+            out.email = rec.email;
+            out.idpSession = rec.idpSession;
+            out.expiresAt = rec.expiresAt == 0 ? null : Instant.ofEpochMilli(rec.expiresAt);
+            return out;
+        }
+    }
+
+    /**
+     * Tracked, and not past its expiry, idle timeout or absolute lifetime; an
+     * expired session is dropped. Asking is a use: see {@link #active}.
+     *
+     * @param localId the application's session id
+     * @return true when the session is live
+     */
     public boolean contains(String localId) {
-        return !find(session -> localId.equals(session.localId)).isEmpty();
+        return active(localId);
+    }
+
+    private void unlist(Rec rec) {
+        for (String by : BY.keySet()) {
+            String value = rec.value(by);
+            if (value != null) member(by, value, rec.localId, false);
+        }
+    }
+
+    /**
+     * Whether a local session is still in the index: not ended by a Shared
+     * Signals event, not past its assertion's session, not idle for the idle
+     * timeout and not older than the absolute lifetime. A live entry is marked
+     * used (written back at most once a minute). An application calls this on
+     * each request and signs the person out when it is false.
+     *
+     * @param localId the application's session id
+     * @return true when the session is live
+     */
+    public boolean active(String localId) {
+        if (localId == null) return false;
+        Rec rec = live(localId);
+        if (rec == null) return false;
+        long now = System.currentTimeMillis();
+        if (now - rec.lastUsedAt >= TOUCH_EVERY_MS) {
+            rec.lastUsedAt = now;
+            // A lost race means another request wrote it, or it was removed:
+            // either way the next read decides.
+            store.compareAndSet(rec.slot, rec.raw, encode(NAMESPACE, rec.slot, record(rec)), hint(rec));
+        }
+        return true;
     }
 
     public List<String> byPerson(String person) {
-        return find(session -> person.equals(session.person));
+        return find("person", person);
     }
 
     public List<String> byEmail(String email) {
-        String wanted = email.toLowerCase();
-        return find(session -> wanted.equals(session.email));
+        return find("email", email == null ? null : email.toLowerCase(Locale.ROOT));
     }
 
     public List<String> byIdpSession(String idpSession) {
-        return find(session -> idpSession.equals(session.idpSession));
+        return find("idpSession", idpSession);
     }
 
-    private synchronized List<String> find(Predicate<Session> match) {
-        Instant now = Instant.now();
+    private List<String> find(String by, String value) {
         List<String> out = new ArrayList<>();
-        Iterator<Map.Entry<String, Session>> it = sessions.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<String, Session> entry = it.next();
-            if (entry.getValue().expiresAt != null && !entry.getValue().expiresAt.isAfter(now)) {
-                it.remove();
-                continue;
-            }
-            if (match.test(entry.getValue())) out.add(entry.getKey());
+        if (value == null) return out;
+        String namespace = BY.get(by);
+        String slot = CacheSeal.slot(keys, namespace, value);
+        String raw = lists.get(slot);
+        if (raw == null) return out;
+        List<String> ids = members(namespace, slot, raw);
+        if (ids == null) {
+            lists.compareAndSet(slot, raw, null);
+            return out;
+        }
+        for (String id : ids) {
+            Rec rec = live(id);
+            if (rec != null && value.equals(rec.value(by))) out.add(id);
+        }
+        if (out.size() != ids.size()) {
+            // Members whose session is gone or now names someone else. A lost
+            // race leaves them for the next lookup.
+            lists.compareAndSet(slot, raw, out.isEmpty() ? null : encode(namespace, slot, list(out)), indexHint());
         }
         return out;
+    }
+
+    /** Adds or removes one local session id in an index entry, by compare-and-set. */
+    private void member(String by, String value, String localId, boolean add) {
+        String namespace = BY.get(by);
+        String slot = CacheSeal.slot(keys, namespace, value);
+        while (true) {
+            String raw = lists.get(slot);
+            List<String> ids = raw == null ? new ArrayList<>() : members(namespace, slot, raw);
+            if (ids == null) ids = new ArrayList<>();
+            int before = ids.size();
+            boolean has = ids.contains(localId);
+            // Members whose session entry is gone (evicted, expired in the
+            // store) go when the list is next written, so it stays as long
+            // as the person's live sessions.
+            ids.removeIf(id -> !id.equals(localId) && store.get(CacheSeal.slot(keys, NAMESPACE, id)) == null);
+            if (add == has && ids.size() == before) return;
+            if (add && !has) {
+                ids.add(localId);
+            } else if (!add) {
+                ids.remove(localId);
+            }
+            String next = ids.isEmpty() ? null : encode(namespace, slot, list(ids));
+            if (lists.compareAndSet(slot, raw, next, indexHint())) return;
+        }
+    }
+
+    /** The entry for a local session if it is live; an expired or unreadable one is deleted. */
+    private Rec live(String localId) {
+        String slot = CacheSeal.slot(keys, NAMESPACE, localId);
+        String raw = store.get(slot);
+        if (raw == null) return null;
+        Rec rec = decode(slot, raw);
+        if (rec == null || !localId.equals(rec.localId) || expired(rec, System.currentTimeMillis())) {
+            if (store.compareAndSet(slot, raw, null) && rec != null && localId.equals(rec.localId)) unlist(rec);
+            return null;
+        }
+        return rec;
+    }
+
+    private boolean expired(Rec rec, long now) {
+        if (rec.expiresAt > 0 && rec.expiresAt <= now) return true;
+        if (absoluteLifetimeMs > 0 && now - rec.createdAt >= absoluteLifetimeMs) return true;
+        return idleTimeoutMs > 0 && now - rec.lastUsedAt >= idleTimeoutMs;
+    }
+
+    /** When the store may forget the entry: the earlier of the assertion's end and the absolute lifetime. */
+    private long hint(Rec rec) {
+        long until = rec.expiresAt;
+        if (absoluteLifetimeMs > 0) {
+            long cap = rec.createdAt + absoluteLifetimeMs;
+            until = until == 0 ? cap : Math.min(until, cap);
+        }
+        return until;
+    }
+
+    /**
+     * When the store may forget an index entry: the absolute lifetime from
+     * now, so it outlives every session it lists (each is younger).
+     */
+    private long indexHint() {
+        return absoluteLifetimeMs > 0 ? System.currentTimeMillis() + absoluteLifetimeMs : 0;
+    }
+
+    private static Map<String, Object> record(Rec rec) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("localId", rec.localId);
+        out.put("person", rec.person);
+        out.put("email", rec.email);
+        out.put("idpSession", rec.idpSession);
+        out.put("expiresAt", rec.expiresAt);
+        out.put("createdAt", rec.createdAt);
+        out.put("lastUsedAt", rec.lastUsedAt);
+        return out;
+    }
+
+    private static Map<String, Object> list(List<String> ids) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ids", new ArrayList<>(ids));
+        return out;
+    }
+
+    private String encode(String namespace, String slot, Map<String, Object> value) {
+        String text = Json.stringify(value);
+        if (keys == null) return text;
+        byte[] plain = text.getBytes(StandardCharsets.UTF_8);
+        try {
+            return CacheSeal.seal(keys, namespace, slot, plain);
+        } finally {
+            Arrays.fill(plain, (byte) 0);
+        }
+    }
+
+    /** The JSON an entry holds, or null when it does not open or parse. */
+    private Map<String, Object> open(String namespace, String slot, String raw) {
+        String text = raw;
+        if (keys != null) {
+            byte[] plain = CacheSeal.open(keys, namespace, slot, raw);
+            if (plain == null) return null;
+            text = new String(plain, StandardCharsets.UTF_8);
+            Arrays.fill(plain, (byte) 0);
+        }
+        try {
+            return Json.object(Json.parse(text));
+        } catch (RuntimeException err) {
+            // The message names a position, never the entry's text.
+            Caught.warn(err);
+            return null;
+        }
+    }
+
+    private Rec decode(String slot, String raw) {
+        Map<String, Object> map = open(NAMESPACE, slot, raw);
+        if (map == null) return null;
+        Rec rec = new Rec();
+        rec.raw = raw;
+        rec.slot = slot;
+        rec.localId = text(map.get("localId"));
+        rec.person = text(map.get("person"));
+        rec.email = text(map.get("email"));
+        rec.idpSession = text(map.get("idpSession"));
+        rec.expiresAt = number(map.get("expiresAt"));
+        rec.createdAt = number(map.get("createdAt"));
+        rec.lastUsedAt = number(map.get("lastUsedAt"));
+        return rec.localId == null ? null : rec;
+    }
+
+    private List<String> members(String namespace, String slot, String raw) {
+        Map<String, Object> map = open(namespace, slot, raw);
+        if (map == null || !(map.get("ids") instanceof List<?> list)) return null;
+        List<String> out = new ArrayList<>();
+        for (Object item : list) if (item instanceof String id) out.add(id);
+        return out;
+    }
+
+    private static String text(Object value) {
+        return value instanceof String text ? text : null;
+    }
+
+    private static long number(Object value) {
+        return value instanceof Number number ? number.longValue() : 0;
     }
 
     public static Session trackedFrom(String localId, WsFedLogin login, String subjectAttribute, Instant expiresAt) {
@@ -120,5 +464,11 @@ public final class SessionIndex {
         session.idpSession = login.sessionIndex;
         session.expiresAt = expiresAt != null ? expiresAt : login.sessionNotOnOrAfter;
         return session;
+    }
+
+    @Override
+    public String toString() {
+        return "SessionIndex[store=" + store + ", sealed=" + (keys != null) + ", keys=<redacted>, idleTimeoutMs="
+                + idleTimeoutMs + ", absoluteLifetimeMs=" + absoluteLifetimeMs + "]";
     }
 }

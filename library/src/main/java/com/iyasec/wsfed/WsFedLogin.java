@@ -28,4 +28,20 @@ public final class WsFedLogin {
     public Instant notOnOrAfter;
     public String requestId;
     public String relayState;
+
+    /**
+     * Prints what kind of sign-in this is, never who: the name, the
+     * attributes' values, the session index, the assertion id, the request
+     * id and the relay state are {@code <redacted>}.
+     */
+    @Override
+    public String toString() {
+        return "WsFedLogin[issuer=" + issuer + ", realm=" + realm + ", trustVersion=" + trustVersion
+                + ", nameId=<redacted>, nameIdFormat=" + nameIdFormat + ", authnInstant=" + authnInstant
+                + ", sessionIndex=<redacted>, sessionNotOnOrAfter=" + sessionNotOnOrAfter
+                + ", authnContextClassRef=" + authnContextClassRef
+                + ", attributes=" + (attributes == null ? "null" : attributes.keySet() + "=<redacted>")
+                + ", encrypted=" + encrypted + ", assertionId=<redacted>, notOnOrAfter=" + notOnOrAfter
+                + ", requestId=<redacted>, relayState=<redacted>]";
+    }
 }

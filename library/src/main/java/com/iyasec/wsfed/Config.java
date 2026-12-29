@@ -72,6 +72,13 @@ public final class Config {
         }
         if (config.get("idpCa") instanceof String ca && !ca.isBlank()) out.idpCa = material(ca, base, "idpCa");
         if (config.get("idpEntityId") instanceof String entity && !entity.isBlank()) out.idpEntityId = entity;
+        Object cache = config.get("tokenCache");
+        if (cache != null) {
+            Map<String, Object> cacheMap = Json.object(cache);
+            if (cacheMap == null) throw new WsFedError("config", "tokenCache must be an object");
+            out.tokenCacheIdleTimeoutSec = seconds(cacheMap, "idleTimeoutSec", out.tokenCacheIdleTimeoutSec);
+            out.tokenCacheAbsoluteLifetimeSec = seconds(cacheMap, "absoluteLifetimeSec", out.tokenCacheAbsoluteLifetimeSec);
+        }
         if (config.get("ssf") instanceof Map<?, ?> ssf) {
             Map<String, Object> section = new LinkedHashMap<>();
             ssf.forEach((key, value) -> section.put(String.valueOf(key), value));
@@ -136,6 +143,17 @@ public final class Config {
             }
         }
         return resolve(merged, Path.of(path).toAbsolutePath().getParent().toString());
+    }
+
+    /** A whole number of seconds, 0 (off) or more; 0 is a legal value, so never {@code value || fallback}. */
+    private static long seconds(Map<String, Object> config, String key, long fallback) {
+        if (!config.containsKey(key) || config.get(key) == null) return fallback;
+        Object value = config.get(key);
+        if (value instanceof Boolean || !(value instanceof Number number) || number.doubleValue() != Math.floor(number.doubleValue())
+                || number.doubleValue() < 0 || number.doubleValue() > 3.15e9) {
+            throw new WsFedError("config", "tokenCache." + key + " must be a whole number of seconds, 0 (off) or more");
+        }
+        return number.longValue();
     }
 
     private static boolean flag(Map<String, Object> config, String key, boolean fallback) {

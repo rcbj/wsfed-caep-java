@@ -51,10 +51,13 @@ public final class Events {
         }
         for (String name : List.of("session_revoked", "credential_change", "assurance_level_change", "token_claims_change",
                 "account_disabled", "account_enabled", "account_purged", "credential_compromise", "sessions_revoked",
-                "account_credential_change_required")) {
+                "account_credential_change_required", "identifier_changed")) {
             DEFAULT_EVENTS_REQUESTED.add(EVENT.get(name));
         }
-        for (String name : List.of("session_revoked", "account_disabled", "account_purged", "credential_compromise", "sessions_revoked")) {
+        // identifier-changed ends the sessions tracked under the old identifier:
+        // the index would otherwise keep them under a name no later event uses.
+        for (String name : List.of("session_revoked", "account_disabled", "account_purged", "credential_compromise", "sessions_revoked",
+                "identifier_changed")) {
             DEFAULT_ENDING_EVENTS.add(EVENT.get(name));
         }
     }

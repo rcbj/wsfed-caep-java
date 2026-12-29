@@ -168,6 +168,12 @@ public final class RelyingParty {
             this.url = url;
             this.wctx = wctx;
         }
+
+        /** The id and wctx are what the browser must bring back; the URL carries them. */
+        @Override
+        public String toString() {
+            return "LoginRequest[id=<redacted>, url=<redacted>, wctx=<redacted>]";
+        }
     }
 
     public LoginRequest login() {
@@ -241,7 +247,7 @@ public final class RelyingParty {
         List<String> expected = expected(requestId);
         if (got != null) {
             if (!expected.contains(got)) {
-                throw new WsFedError("validation", "the response answers " + got + ", which is not a sign-in this browser has outstanding");
+                throw new WsFedError("validation", "the response answers a request id that is not a sign-in this browser has outstanding");
             }
         } else if (!config.allowUnsolicited) {
             throw new WsFedError("validation", "the response is unsolicited (its wctx names no request), and unsolicited responses are not accepted");

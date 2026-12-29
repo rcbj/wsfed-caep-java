@@ -41,6 +41,22 @@ public final class Resolved {
      */
     public String ssfClientCertificate;
     public String ssfClientKey;
+    /** {@code tokenCache.idleTimeoutSec}: the session index forgets an entry unused this long; 0 is off. */
+    public long tokenCacheIdleTimeoutSec = 86_400;
+    /** {@code tokenCache.absoluteLifetimeSec}: the session index forgets an entry this old; 0 is off. */
+    public long tokenCacheAbsoluteLifetimeSec = 2_592_000;
+
+    /** Never prints a private key. */
+    @Override
+    public String toString() {
+        return "Resolved[realm=" + realm + ", replyUrl=" + replyUrl + ", idpEntityId=" + idpEntityId
+                + ", privateKey=" + (privateKey == null && decryptionKey == null ? "null" : "<redacted>")
+                + ", certificate=" + (certificate == null ? "null" : certificate.getSubjectX500Principal().getName())
+                + ", ssfClientKey=" + (ssfClientKey == null ? "null" : "<redacted>")
+                + ", wantAssertionsEncrypted=" + wantAssertionsEncrypted + ", allowUnsolicited=" + allowUnsolicited
+                + ", signals=" + signals + ", tokenCacheIdleTimeoutSec=" + tokenCacheIdleTimeoutSec
+                + ", tokenCacheAbsoluteLifetimeSec=" + tokenCacheAbsoluteLifetimeSec + "]";
+    }
 
     /**
      * The certificate chain and private key (PEM) the Shared Signals receiver

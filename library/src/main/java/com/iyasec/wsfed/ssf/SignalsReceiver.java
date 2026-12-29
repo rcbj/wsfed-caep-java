@@ -45,6 +45,14 @@ public final class SignalsReceiver {
         public boolean ended;
         public Number iat;
         public String txn;
+
+        /** The subject and the local session ids are {@code <redacted>}. */
+        @Override
+        public String toString() {
+            return "SignalEvent[type=" + type + ", jti=" + jti + ", subject=<redacted>, sessions="
+                    + (sessions == null ? "null" : sessions.size() + "=<redacted>") + ", ended=" + ended
+                    + ", iat=" + iat + ", txn=" + txn + "]";
+        }
     }
 
     public static final class Options {
