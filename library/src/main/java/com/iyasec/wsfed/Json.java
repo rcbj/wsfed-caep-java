@@ -105,9 +105,13 @@ public final class Json {
         }
     }
 
+    /** The deepest nesting of objects and arrays parsed; anything deeper is refused. */
+    static final int MAX_DEPTH = 64;
+
     private static final class Parser {
         private final String s;
         private int i;
+        private int depth;
 
         private Parser(String s) {
             this.s = s == null ? "" : s;
@@ -126,11 +130,16 @@ public final class Json {
             throw new WsFedError("config", "JSON has an unexpected character");
         }
 
+        private void enter() {
+            if (++depth > MAX_DEPTH) throw new WsFedError("config", "JSON nesting is deeper than " + MAX_DEPTH);
+        }
+
         private Map<String, Object> object() {
+            enter();
             i++;
             Map<String, Object> out = new LinkedHashMap<>();
             skip();
-            if (peek('}')) { i++; return out; }
+            if (peek('}')) { i++; depth--; return out; }
             while (true) {
                 skip();
                 if (i >= s.length() || s.charAt(i) != '"') throw new WsFedError("config", "JSON object key is not a string");
@@ -140,21 +149,22 @@ public final class Json {
                 i++;
                 out.put(key, value());
                 skip();
-                if (peek('}')) { i++; return out; }
+                if (peek('}')) { i++; depth--; return out; }
                 if (!peek(',')) throw new WsFedError("config", "JSON object is missing a comma");
                 i++;
             }
         }
 
         private List<Object> array() {
+            enter();
             i++;
             List<Object> out = new ArrayList<>();
             skip();
-            if (peek(']')) { i++; return out; }
+            if (peek(']')) { i++; depth--; return out; }
             while (true) {
                 out.add(value());
                 skip();
-                if (peek(']')) { i++; return out; }
+                if (peek(']')) { i++; depth--; return out; }
                 if (!peek(',')) throw new WsFedError("config", "JSON array is missing a comma");
                 i++;
             }

@@ -209,7 +209,7 @@ public final class XmlEncryption {
         base64(text(cipherValue(data)));
         byte[] contentKey = contentKey(encryptedKeys.get(0), key, alg, cipher.keyLength);
         XmlProvider provider = XmlProviders.content(alg);
-        byte[] plain = crypto(() -> provider.decrypt(data, alg, contentKey));
+        byte[] plain = crypto(() -> provider.decrypt(data, alg, contentKey, allowCbc));
         return new String(plain, java.nio.charset.StandardCharsets.UTF_8);
     }
 

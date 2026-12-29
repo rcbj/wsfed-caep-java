@@ -12,6 +12,8 @@ import org.apache.xml.security.encryption.EncryptedData;
 import org.apache.xml.security.encryption.EncryptedKey;
 import org.apache.xml.security.encryption.XMLCipher;
 import org.apache.xml.security.signature.Reference;
+import org.apache.xml.security.signature.SignedInfo;
+import org.apache.xml.security.transforms.Transforms;
 import org.apache.xml.security.signature.XMLSignature;
 import org.apache.xml.security.signature.XMLSignatureInput;
 import org.w3c.dom.Element;
@@ -29,12 +31,39 @@ public final class SantuarioXmlProvider implements XmlProvider {
     private SantuarioXmlProvider() {}
 
     @Override
-    public byte[] verify(Element signature, Element signed, PublicKey key) {
+    public byte[] verify(Element signature, Element signed, PublicKey key, String method) {
+        return verify(signature, signed, key, method, Provider.STANDARD);
+    }
+
+    /** Santuario's verification, with the policy checks of {@link XmlProvider#verify}, for the rows of {@code provider}. */
+    static byte[] verify(Element signature, Element signed, PublicKey key, String method, Provider provider) {
         try {
+            if (signature == null || signed == null || key == null || method == null) return null;
+            if (!XmlPolicy.routed(AlgorithmTable.Kind.XML_SIGNATURE, method, provider)) return null;
+            if (!XmlPolicy.signatureKeyFits(key, method)) return null;
+            String id = signed.getAttributeNS(null, "ID");
+            if (id.isEmpty() || XmlPolicy.sameId(signed, id) != 1) return null;
+            signed.setIdAttributeNS(null, "ID", true);
             XMLSignature xml = new XMLSignature(signature, "", true);
             xml.setFollowNestedManifests(false);
-            if (!xml.checkSignatureValue(key)) return null;
-            Reference reference = xml.getSignedInfo().item(0);
+            SignedInfo info = xml.getSignedInfo();
+            if (!method.equals(info.getSignatureMethodURI())) return null;
+            if (!XmlPolicy.CANONICALIZATIONS.contains(info.getCanonicalizationMethodURI())) return null;
+            if (info.getLength() != 1) return null;
+            Reference reference = info.item(0);
+            if (!("#" + id).equals(reference.getURI())) return null;
+            if (!XmlPolicy.routed(AlgorithmTable.Kind.XML_DIGEST, reference.getMessageDigestAlgorithm().getAlgorithmURI(), Provider.STANDARD)) {
+                return null;
+            }
+            Transforms transforms = reference.getTransforms();
+            for (int i = 0; transforms != null && i < transforms.getLength(); i++) {
+                String uri = transforms.item(i).getURI();
+                if (!XmlPolicy.ENVELOPED.equals(uri) && !XmlPolicy.CANONICALIZATIONS.contains(uri)) return null;
+            }
+            boolean valid = provider == Provider.IYA
+                    ? IyaXmlProvider.withinThisLibrary(() -> xml.checkSignatureValue(key))
+                    : xml.checkSignatureValue(key);
+            if (!valid) return null;
             XMLSignatureInput input = reference.getContentsBeforeTransformation();
             // The element the Reference resolved to must be the one the caller reads.
             if (input == null || input.getSubNode() != signed) return null;
@@ -48,6 +77,10 @@ public final class SantuarioXmlProvider implements XmlProvider {
     @Override
     public byte[] unwrapKey(Element encryptedKey, RecipientKey key, String contentAlgorithm, int keyLength) throws Exception {
         String method = algorithm(encryptedKey);
+        XmlPolicy.require(XmlPolicy.routed(AlgorithmTable.Kind.XML_KEY_TRANSPORT, method, Provider.STANDARD), "not a key transport Santuario runs here");
+        XmlPolicy.require(XmlPolicy.contentKeyLength(contentAlgorithm) == keyLength, "not an accepted content cipher and key length");
+        XmlPolicy.require(key != null && key.jdk() instanceof java.security.interfaces.RSAPrivateCrtKey rsa
+                && rsa.getModulus().bitLength() >= XmlPolicy.MIN_RSA_BITS, "RSA-OAEP needs an RSA key of 2048 bits or more");
         XMLCipher cipher = XMLCipher.getInstance();
         cipher.setSecureValidation(true);
         cipher.init(XMLCipher.UNWRAP_MODE, key.jdk());
@@ -62,7 +95,10 @@ public final class SantuarioXmlProvider implements XmlProvider {
     }
 
     @Override
-    public byte[] decrypt(Element encryptedData, String contentAlgorithm, byte[] contentKey) throws Exception {
+    public byte[] decrypt(Element encryptedData, String contentAlgorithm, byte[] contentKey, boolean allowCbc) throws Exception {
+        XmlPolicy.require(XmlPolicy.routed(AlgorithmTable.Kind.XML_CONTENT, contentAlgorithm, Provider.STANDARD), "not an accepted content cipher");
+        XmlPolicy.require(allowCbc || !XmlPolicy.isCbc(contentAlgorithm), "AES-CBC is not allowed");
+        XmlPolicy.require(contentKey != null && contentKey.length == XmlPolicy.contentKeyLength(contentAlgorithm), "the content key is not the cipher's length");
         if (!contentAlgorithm.equals(algorithm(encryptedData))) throw new IllegalStateException("the EncryptedData's method changed");
         XMLCipher cipher = XMLCipher.getInstance(contentAlgorithm);
         cipher.setSecureValidation(true);

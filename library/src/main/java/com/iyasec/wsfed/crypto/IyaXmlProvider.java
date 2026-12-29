@@ -97,7 +97,13 @@ public final class IyaXmlProvider implements XmlProvider {
      */
     static synchronized void register() {
         if (registered) return;
-        for (Map.Entry<String, Class<? extends PostQuantumSignature>> method : METHODS.entrySet()) {
+        register(METHODS);
+        registered = true;
+    }
+
+    /** Registers each method, then checks that Santuario holds exactly that class for it; throws otherwise. */
+    static void register(Map<String, Class<? extends PostQuantumSignature>> methods) {
+        for (Map.Entry<String, Class<? extends PostQuantumSignature>> method : methods.entrySet()) {
             try {
                 SignatureAlgorithm.register(method.getKey(), method.getValue());
             } catch (org.apache.xml.security.exceptions.AlgorithmAlreadyRegisteredException err) {
@@ -121,13 +127,32 @@ public final class IyaXmlProvider implements XmlProvider {
                         + ", not to this library's " + method.getValue().getName());
             }
         }
-        registered = true;
+    }
+
+    // Set only while this library's own verification runs on this thread: the registered
+    // methods verify nothing for any other Santuario user in the process.
+    private static final ThreadLocal<Boolean> WITHIN = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    interface Check {
+        boolean run() throws Exception;
+    }
+
+    /** Runs a Santuario check during which this library's post-quantum methods may verify. */
+    static boolean withinThisLibrary(Check check) throws Exception {
+        boolean outer = WITHIN.get();
+        WITHIN.set(Boolean.TRUE);
+        try {
+            return check.run();
+        } finally {
+            WITHIN.set(outer);
+        }
     }
 
     @Override
-    public byte[] verify(Element signature, Element signed, PublicKey key) {
-        // The SignatureMethod is registered into Santuario, which does everything else.
-        return SantuarioXmlProvider.INSTANCE.verify(signature, signed, key);
+    public byte[] verify(Element signature, Element signed, PublicKey key, String method) {
+        // The SignatureMethod is registered into Santuario, which does everything else, under
+        // the same policy checks as the standard rows.
+        return SantuarioXmlProvider.verify(signature, signed, key, method, Provider.IYA);
     }
 
     /**
@@ -138,7 +163,12 @@ public final class IyaXmlProvider implements XmlProvider {
     public byte[] unwrapKey(Element encryptedKey, RecipientKey key, String contentAlg, int keyLength) throws Exception {
         Element method = child(encryptedKey, XENC, "EncryptionMethod");
         String alg = method == null ? "" : method.getAttribute("Algorithm");
-        if (WRAPS.containsKey(alg)) return ecdhEs(encryptedKey, key, alg);
+        XmlPolicy.require(XmlPolicy.contentKeyLength(contentAlg) == keyLength, "not an accepted content cipher and key length");
+        if (WRAPS.containsKey(alg)) {
+            XmlPolicy.require(XmlPolicy.routed(AlgorithmTable.Kind.XML_KEY_WRAP, alg, Provider.IYA), "not a key wrap this library runs");
+            return ecdhEs(encryptedKey, key, alg);
+        }
+        XmlPolicy.require(XmlPolicy.routed(AlgorithmTable.Kind.XML_KEY_TRANSPORT, alg, Provider.IYA), "not a key transport this library runs");
         Element kdf = child(method, XENC11, "KeyDerivationMethod");
         if (kdf == null || !HKDF.equals(kdf.getAttribute("Algorithm"))) fail("the ML-KEM key derivation must be " + HKDF);
         Element params = child(kdf, DSIG_MORE_2021, "HKDFParams");
@@ -150,8 +180,9 @@ public final class IyaXmlProvider implements XmlProvider {
         byte[] info = base64(text(child(params, DSIG_MORE_2021, "Info")));
         byte[] expected = (alg + "|" + contentAlg).getBytes(StandardCharsets.US_ASCII);
         if (!Arrays.equals(info, expected)) fail("the HKDF Info is not \"<kem URI>|<content cipher URI>\"");
-        if (!(key.parameter() instanceof MLKEMPrivateKeyParameters dk)) {
-            throw new IllegalStateException("not an ML-KEM key");
+        if (!(key.parameter() instanceof MLKEMPrivateKeyParameters dk)
+                || !alg.endsWith("#" + dk.getParameters().getName().toLowerCase(java.util.Locale.ROOT))) {
+            throw new IllegalStateException("not an ML-KEM key of the method's size");
         }
         byte[] cipherValue = base64(text(child(child(encryptedKey, XENC, "CipherData"), XENC, "CipherValue")));
         if (cipherValue.length != kemCiphertextLength(dk.getParameters())) throw new IllegalArgumentException("ML-KEM ciphertext length");
@@ -169,14 +200,24 @@ public final class IyaXmlProvider implements XmlProvider {
      * the bit strings and the originator key's curve.
      */
     private static byte[] ecdhEs(Element encryptedKey, RecipientKey recipient, String wrapAlg) throws Exception {
-        if (!(recipient.parameter() instanceof ECPrivateKeyParameters key)) throw new IllegalStateException("not an EC key");
+        if (!(recipient.parameter() instanceof ECPrivateKeyParameters key)
+                || !(key.getParameters() instanceof ECNamedDomainParameters domain)) {
+            throw new IllegalStateException("not a named-curve EC key");
+        }
         Element agreement = descendant(child(encryptedKey, DS, "KeyInfo"), XENC, "AgreementMethod");
-        Element params = child(child(agreement, XENC11, "KeyDerivationMethod"), XENC11, "ConcatKDFParams");
-        String digestName = DIGESTS.get(child(params, DS, "DigestMethod").getAttribute("Algorithm"));
+        XmlPolicy.require(agreement != null && (XENC11 + "ECDH-ES").equals(agreement.getAttribute("Algorithm")), "no ECDH-ES AgreementMethod");
+        Element kdf = child(agreement, XENC11, "KeyDerivationMethod");
+        XmlPolicy.require(kdf != null && (XENC11 + "ConcatKDF").equals(kdf.getAttribute("Algorithm")), "not ConcatKDF");
+        Element params = child(kdf, XENC11, "ConcatKDFParams");
+        Element digestMethod = child(params, DS, "DigestMethod");
+        String digestName = digestMethod == null ? null : DIGESTS.get(digestMethod.getAttribute("Algorithm"));
+        XmlPolicy.require(digestName != null, "the ConcatKDF digest is not SHA-256, SHA-384 or SHA-512");
         byte[] otherInfo = concat(bitString(params, "AlgorithmID"), bitString(params, "PartyUInfo"), bitString(params, "PartyVInfo"),
             bitString(params, "SuppPubInfo"), bitString(params, "SuppPrivInfo"));
         Element value = descendant(child(agreement, XENC, "OriginatorKeyInfo"), DSIG11, "ECKeyValue");
-        ECNamedDomainParameters domain = (ECNamedDomainParameters) key.getParameters();
+        Element curve = child(value, DSIG11, "NamedCurve");
+        String curveUri = curve == null ? "" : curve.getAttribute("URI");
+        XmlPolicy.require(curveUri.equals("urn:oid:" + domain.getName().getId()), "the originator key is not on the decryption key's curve");
         byte[] point = base64(text(child(value, DSIG11, "PublicKey")));
         ECPublicKeyParameters originator = new ECPublicKeyParameters(domain.getCurve().decodePoint(point), domain);
         ECDHBasicAgreement ecdh = new ECDHBasicAgreement();
@@ -200,10 +241,11 @@ public final class IyaXmlProvider implements XmlProvider {
         return wrap.unwrap(cipherValue, 0, cipherValue.length);
     }
 
-    /** A ConcatKDFParams attribute: hex, whose first octet counts the padding bits (checked to be 0). */
+    /** A ConcatKDFParams attribute: hex, whose first octet counts the padding bits (it must be 0). */
     private static byte[] bitString(Element params, String name) {
         String hex = params.getAttribute(name);
-        if (hex.length() < 2) return new byte[0];
+        if (hex.isEmpty()) return new byte[0];
+        XmlPolicy.require(hex.length() % 2 == 0 && hex.startsWith("00"), "ConcatKDFParams " + name + " is not a whole-octet bit string");
         return java.util.HexFormat.of().parseHex(hex.substring(2));
     }
 
@@ -235,7 +277,7 @@ public final class IyaXmlProvider implements XmlProvider {
     }
 
     @Override
-    public byte[] decrypt(Element encryptedData, String contentAlgorithm, byte[] contentKey) {
+    public byte[] decrypt(Element encryptedData, String contentAlgorithm, byte[] contentKey, boolean allowCbc) {
         throw new UnsupportedOperationException("every content cipher is Santuario's");
     }
 
@@ -354,7 +396,8 @@ public final class IyaXmlProvider implements XmlProvider {
 
         @Override
         protected boolean engineVerify(byte[] signature) {
-            if (publicKey == null) return false;
+            // Registered process-wide, but it verifies only inside this library's own check.
+            if (publicKey == null || !WITHIN.get()) return false;
             byte[] message = data.toByteArray();
             if (name.startsWith("ML-DSA")) return IyaJoseProvider.verifyMlDsa(name, publicKey, new byte[0], message, signature);
             return IyaJoseProvider.verifySlhDsa(name, publicKey, message, signature);

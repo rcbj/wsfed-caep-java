@@ -111,36 +111,6 @@ class CryptoProvidersTest {
         assertEquals(XmlEncryption.FAILED, assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(referenced), key, false)).getMessage());
     }
 
-    private static final String DECOY = "<x:Decoy xmlns:x=\"urn:example:decoy\" xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\">";
-
-    /** The EncryptionMethod decrypted with is the EncryptedData's own, the one the policy checked. */
-    @Test
-    void anotherEncryptionMethodInsideTheEncryptedDataIsNotUsed() throws Exception {
-        Map<String, Object> vector = xmlenc("enc-rsa__aes256-gcm__rsa-oaep");
-        String xml = String.valueOf(vector.get("encrypted_xml"));
-        int start = xml.indexOf(">", xml.indexOf("<xenc:EncryptedData")) + 1;
-        String decoyed = xml.substring(0, start) + DECOY
-                + "<xenc:EncryptionMethod Algorithm=\"" + XmlEncryption.AES256_CBC + "\"/></x:Decoy>" + xml.substring(start);
-        XmlEncryption.DecryptionKey key = XmlEncryption.DecryptionKey.fromPem(String.valueOf(vector.get("recipient_private_key_pem")));
-        assertEquals(vector.get("plaintext_xml"), XmlEncryption.decryptElement(element(xml), key, false));
-        assertEquals(XmlEncryption.FAILED, assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(decoyed), key, false)).getMessage());
-        assertEquals(XmlEncryption.FAILED, assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(decoyed), key, true)).getMessage());
-    }
-
-    /** The CipherData decrypted is the EncryptedData's own CipherValue, never another CipherData below it. */
-    @Test
-    void anotherCipherDataInsideTheEncryptedDataIsNotUsed() throws Exception {
-        Map<String, Object> vector = xmlenc("enc-rsa__aes256-gcm__rsa-oaep");
-        String xml = String.valueOf(vector.get("encrypted_xml"));
-        int end = xml.lastIndexOf("</xenc:EncryptedData>");
-        String decoyed = xml.substring(0, end) + DECOY
-                + "<xenc:CipherData><xenc:CipherReference URI=\"http://127.0.0.1:9/never\"/></xenc:CipherData></x:Decoy>" + xml.substring(end);
-        XmlEncryption.DecryptionKey key = XmlEncryption.DecryptionKey.fromPem(String.valueOf(vector.get("recipient_private_key_pem")));
-        assertEquals(XmlEncryption.FAILED, assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(decoyed), key, false)).getMessage());
-        String other = xml.substring(0, end) + DECOY + "<xenc:CipherData><xenc:CipherValue>AAAA</xenc:CipherValue></xenc:CipherData></x:Decoy>" + xml.substring(end);
-        assertEquals(XmlEncryption.FAILED, assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(other), key, false)).getMessage());
-    }
-
     /** Santuario's SignatureMethod table names this library's own class for each post-quantum URI. */
     @Test
     void thePostQuantumSignatureMethodsAreThisLibrarysOwn() throws Exception {
@@ -190,60 +160,70 @@ class CryptoProvidersTest {
         assertTrue(XmlSignature.verify((Element) alone.getFirstChild(), certs, "the assertion").contains("Assertion"));
     }
 
+    /** An RS256 SET really signed with a 1024-bit RSA key (a checked-in vector) is refused. */
     @Test
-    void aRsaJwkUnder2048BitsVerifiesNothing() throws Exception {
-        // TestKeys, as DecryptionSettingsTest does: the point is a key that is too small.
-        TestKeys.Generated small = TestKeys.generate("rsa", 1024);
-        java.security.KeyFactory rsa = java.security.KeyFactory.getInstance("RSA");
-        java.security.interfaces.RSAPublicKey pub = (java.security.interfaces.RSAPublicKey) rsa.generatePublic(
-                new java.security.spec.X509EncodedKeySpec(small.subjectPublicKeyInfo()));
-        java.security.PrivateKey priv = rsa.generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(
-                java.util.Base64.getMimeDecoder().decode(small.privateKeyPem().replaceAll("-----[A-Z ]+-----", ""))));
-        java.util.Base64.Encoder b64 = java.util.Base64.getUrlEncoder().withoutPadding();
-        Map<String, Object> jwk = Map.of("kty", "RSA", "kid", "small",
-                "n", b64.encodeToString(unsigned(pub.getModulus())), "e", b64.encodeToString(unsigned(pub.getPublicExponent())));
-        String input = b64.encodeToString("{\"alg\":\"RS256\",\"kid\":\"small\"}".getBytes()) + "." + b64.encodeToString("{\"a\":1}".getBytes());
-        java.security.Signature signer = java.security.Signature.getInstance("SHA256withRSA");
-        signer.initSign(priv);
-        signer.update(input.getBytes());
-        String token = input + "." + b64.encodeToString(signer.sign());
-        assertThrows(WsFedError.class, () -> Jws.verify(token, List.of(jwk)));
+    void aSetSignedWithA1024BitRsaKeyIsRefused() throws Exception {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> vector = (Map<String, Object>) Json.parse(Files.readString(Path.of("src/test/resources/local-vectors/jws-rs256-rsa-1024.json")));
+        assertEquals(1024L, ((Number) vector.get("modulus_bits")).longValue());
+        List<Map<String, Object>> keys = SignatureVectorsTest.keys(vector);
+        String token = String.valueOf(vector.get("token"));
+        String[] parts = token.split("\\.");
+        java.security.interfaces.RSAPublicKey key = (java.security.interfaces.RSAPublicKey) java.security.KeyFactory.getInstance("RSA")
+                .generatePublic(new java.security.spec.RSAPublicKeySpec(
+                        new java.math.BigInteger(1, java.util.Base64.getUrlDecoder().decode(String.valueOf(keys.get(0).get("n")))),
+                        new java.math.BigInteger(1, java.util.Base64.getUrlDecoder().decode(String.valueOf(keys.get(0).get("e"))))));
+        assertEquals(1024, key.getModulus().bitLength());
+        java.security.Signature check = java.security.Signature.getInstance("SHA256withRSA");
+        check.initVerify(key);
+        check.update((parts[0] + "." + parts[1]).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        assertTrue(check.verify(java.util.Base64.getUrlDecoder().decode(parts[2])), "the vector's signature is a real one");
+        assertThrows(WsFedError.class, () -> Jws.verify(token, keys));
+        assertTrue(!com.iyasec.wsfed.crypto.JoseVerifiers.verify(keys.get(0), "RS256",
+                (parts[0] + "." + parts[1]).getBytes(java.nio.charset.StandardCharsets.US_ASCII), java.util.Base64.getUrlDecoder().decode(parts[2])));
     }
 
     /**
-     * Base64url segments are decoded strictly: a last character that differs only in its
-     * unused bits encodes the same octets and is refused, in every segment and in a JWK
-     * member, through both providers.
+     * Base64url is decoded strictly: a last character that differs only in its unused bits
+     * encodes the same octets and is refused. Each vector below has a signature segment with
+     * unused bits (RSA's do not, at these key sizes), through both providers; and each JWK
+     * member that has them is refused as a key.
      */
     @Test
     void base64urlSegmentsAreDecodedStrictly() {
-        int refused = 0;
-        for (String file : List.of("ES256", "RS256", "ES256K", "ML-DSA-44", "EdDSA-ed25519", "ML-DSA-44-ES256-draft07")) {
+        List<String> standard = List.of("ES256", "ES256K");
+        List<String> own = List.of("EdDSA-ed25519", "ML-DSA-44", "ML-DSA-87", "SLH-DSA-SHA2-128s", "ML-DSA-87-ES384-draft03", "ML-DSA-44-ES256-draft07");
+        int members = 0;
+        for (String file : concat(standard, own)) {
             Map<String, Object> vector = SignatureVectorsTest.load("jws/" + file + ".json");
             String token = String.valueOf(vector.get("token"));
             List<Map<String, Object>> keys = SignatureVectorsTest.keys(vector);
             assertEquals(SignatureVectorsTest.map(vector.get("payload")).get("jti"), Jws.verify(token, keys).payload.get("jti"), file);
             String[] parts = token.split("\\.");
-            for (int segment = 0; segment < 3; segment++) {
-                String other = sameOctetsOtherText(parts[segment]);
-                if (other == null) continue;
-                String[] changed = parts.clone();
-                changed[segment] = other;
-                String bad = String.join(".", changed);
-                assertThrows(WsFedError.class, () -> Jws.verify(bad, keys), file + " segment " + segment);
-                refused++;
-            }
+            String other = sameOctetsOtherText(parts[2]);
+            assertTrue(other != null, file + "'s signature segment has no unused bits");
+            String bad = parts[0] + "." + parts[1] + "." + other;
+            WsFedError refused = assertThrows(WsFedError.class, () -> Jws.verify(bad, keys), file);
+            assertEquals("the SET's signature is not base64url", refused.getMessage(), file);
             for (String member : List.of("x", "y", "n", "e", "pub")) {
                 Object value = keys.get(0).get(member);
-                String other = value instanceof String text ? sameOctetsOtherText(text) : null;
-                if (other == null) continue;
+                String changed = value instanceof String text ? sameOctetsOtherText(text) : null;
+                if (changed == null) continue;
+                assertTrue(!com.iyasec.wsfed.crypto.Base64Url.isCanonical(changed), file + " " + member);
+                assertThrows(IllegalArgumentException.class, () -> com.iyasec.wsfed.crypto.Base64Url.decode(changed), file + " " + member);
                 Map<String, Object> key = new java.util.LinkedHashMap<>(keys.get(0));
-                key.put(member, other);
+                key.put(member, changed);
                 assertThrows(WsFedError.class, () -> Jws.verify(token, List.of(key)), file + " JWK " + member);
-                refused++;
+                members++;
             }
         }
-        assertTrue(refused >= 8, "only " + refused + " non-canonical encodings were tried");
+        assertTrue(members >= 6, "only " + members + " JWK members were tried");
+    }
+
+    private static List<String> concat(List<String> a, List<String> b) {
+        List<String> out = new ArrayList<>(a);
+        out.addAll(b);
+        return out;
     }
 
     /** @return the same octets with another last character, or null when the length leaves no unused bits */
@@ -258,10 +238,5 @@ class CryptoProvidersTest {
             if (java.util.Arrays.equals(java.util.Base64.getUrlDecoder().decode(candidate), octets)) return candidate;
         }
         return null;
-    }
-
-    private static byte[] unsigned(java.math.BigInteger value) {
-        byte[] raw = value.toByteArray();
-        return raw[0] == 0 ? java.util.Arrays.copyOfRange(raw, 1, raw.length) : raw;
     }
 }

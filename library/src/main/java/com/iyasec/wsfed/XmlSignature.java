@@ -147,8 +147,6 @@ public final class XmlSignature {
         if (sameId(element, elementId) != 1) {
             throw new WsFedError("signature", what + "'s ID " + elementId + " is not unique in the document");
         }
-        // Santuario resolves "#ID" by the DOM's ID attribute; it is this element's, and only its.
-        element.setIdAttributeNS(null, "ID", true);
         XmlProvider provider = XmlProviders.signature(sigAlg);
         Element value = Xmls.child(signature, Xmls.DS, "SignatureValue");
         for (X509Certificate cert : certs) {
@@ -158,7 +156,7 @@ public final class XmlSignature {
             String raw = jca.endsWith("withECDSA") ? rawEcdsa(original, (ECPublicKey) key) : null;
             try {
                 if (raw != null) value.setTextContent(raw);
-                byte[] signed = provider.verify(signature, element, key);
+                byte[] signed = provider.verify(signature, element, key, sigAlg);
                 if (signed != null) return new String(signed, StandardCharsets.UTF_8);
             } finally {
                 if (raw != null) value.setTextContent(original);
