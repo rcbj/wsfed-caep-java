@@ -41,6 +41,7 @@ public final class SantuarioXmlProvider implements XmlProvider {
             if (signature == null || signed == null || key == null || method == null) return null;
             if (!XmlPolicy.routed(AlgorithmTable.Kind.XML_SIGNATURE, method, provider)) return null;
             if (!XmlPolicy.signatureKeyFits(key, method)) return null;
+            if (provider == Provider.IYA) IyaXmlProvider.ours(method);
             String id = signed.getAttributeNS(null, "ID");
             if (id.isEmpty() || XmlPolicy.sameId(signed, id) != 1) return null;
             signed.setIdAttributeNS(null, "ID", true);

@@ -87,13 +87,14 @@ public final class IyaXmlProvider implements XmlProvider {
 
     /**
      * Registers the post-quantum SignatureMethods with Santuario. Idempotent and
-     * synchronized, and written once, here, never per call.
+     * synchronized, and written once, here, never per call. It never fails class
+     * initialisation: a URI another class already holds is logged here and refused at each
+     * use by {@link #ours(String)}, so the other methods are unaffected.
      *
      * <p><b>The registration is process-wide:</b> Santuario's {@code SignatureAlgorithm}
      * table is static, so these URIs are registered for every user of Santuario in the JVM.
-     * A URI already registered is accepted only when the implementation registered is this
-     * library's own class for it (by name, so a second copy of this library in another class
-     * loader is accepted); anything else fails closed, and no XML signature is verified.
+     * The registered classes refuse to initialise for verification outside this library's own
+     * check, and never sign.
      */
     static synchronized void register() {
         if (registered) return;
@@ -101,7 +102,7 @@ public final class IyaXmlProvider implements XmlProvider {
         registered = true;
     }
 
-    /** Registers each method, then checks that Santuario holds exactly that class for it; throws otherwise. */
+    /** Registers each method; one already registered is left as it is, for {@link #ours} to judge. */
     static void register(Map<String, Class<? extends PostQuantumSignature>> methods) {
         for (Map.Entry<String, Class<? extends PostQuantumSignature>> method : methods.entrySet()) {
             try {
@@ -110,22 +111,32 @@ public final class IyaXmlProvider implements XmlProvider {
                 Caught.warn(err);
             } catch (Exception err) {
                 Caught.error(err);
-                throw new IllegalStateException("the post-quantum XML signature methods cannot be registered", err);
             }
-            String registeredBy;
-            try {
-                javax.xml.parsers.DocumentBuilderFactory factory = javax.xml.parsers.DocumentBuilderFactory.newInstance();
-                factory.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true);
-                org.w3c.dom.Document doc = factory.newDocumentBuilder().newDocument();
-                registeredBy = new SignatureAlgorithm(doc, method.getKey()).getJCEProviderName();
-            } catch (Exception err) {
-                Caught.error(err);
-                throw new IllegalStateException("the post-quantum XML signature method " + method.getKey() + " cannot be checked", err);
-            }
-            if (!method.getValue().getName().equals(registeredBy)) {
-                throw new IllegalStateException(method.getKey() + " is registered in Santuario to " + registeredBy
-                        + ", not to this library's " + method.getValue().getName());
-            }
+        }
+    }
+
+    /** Checks, at each use, that Santuario holds this library's own class for the method; throws otherwise. */
+    static void ours(String uri) {
+        Class<? extends PostQuantumSignature> expected = METHODS.get(uri);
+        if (expected == null) throw new IllegalStateException(uri + " is not one of this library's post-quantum SignatureMethods");
+        ours(uri, expected);
+    }
+
+    static void ours(String uri, Class<? extends PostQuantumSignature> expected) {
+        String registeredBy;
+        try {
+            javax.xml.parsers.DocumentBuilderFactory factory = javax.xml.parsers.DocumentBuilderFactory.newInstance();
+            factory.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true);
+            org.w3c.dom.Document doc = factory.newDocumentBuilder().newDocument();
+            registeredBy = new SignatureAlgorithm(doc, uri).getJCEProviderName();
+        } catch (Exception err) {
+            Caught.error(err);
+            throw new IllegalStateException("the post-quantum XML signature method " + uri + " cannot be checked", err);
+        }
+        // By name, so a second copy of this library in another class loader is accepted.
+        if (!expected.getName().equals(registeredBy)) {
+            throw new IllegalStateException(uri + " is registered in Santuario to " + registeredBy
+                    + ", not to this library's " + expected.getName());
         }
     }
 
@@ -384,6 +395,8 @@ public final class IyaXmlProvider implements XmlProvider {
         protected void engineInitVerify(Key key) throws XMLSignatureException {
             data.reset();
             publicKey = null;
+            // Registered process-wide, but usable only inside this library's own check.
+            if (!WITHIN.get()) throw new XMLSignatureException("empty", new Object[] {"only this library's own verification uses this method"});
             try {
                 SubjectPublicKeyInfo spki = SubjectPublicKeyInfo.getInstance(key.getEncoded());
                 if (oid.equals(spki.getAlgorithm().getAlgorithm().getId()) && spki.getAlgorithm().getParameters() == null) {

@@ -144,15 +144,23 @@ class XmlProviderPolicyTest {
         assertNotNull(IyaXmlProvider.INSTANCE.verify(first(assertion, DSIG, "Signature"), assertion, key, MORE_2026 + "ml-dsa-44"));
     }
 
-    /** A URI Santuario already holds for another class is refused, and nothing is verified with it. */
+    /**
+     * A URI Santuario already holds for another class is refused at its use, and registering
+     * over it fails nothing else: Santuario's own RSA class registered for one of this
+     * library's URIs is never verified with as that method.
+     */
     @Test
-    void aMethodRegisteredToAnotherClassFailsClosed() throws Exception {
+    void aMethodRegisteredToAnotherClassIsRefusedAtUse() throws Exception {
         String uri = "urn:example:iya-test:foreign-registration";
         SignatureAlgorithm.register(uri, org.apache.xml.security.algorithms.implementations.SignatureBaseRSA.SignatureRSASHA256.class);
-        IllegalStateException refused = assertThrows(IllegalStateException.class,
-                () -> IyaXmlProvider.register(Map.of(uri, IyaXmlProvider.MlDsa44.class)));
+        IyaXmlProvider.register(Map.of(uri, IyaXmlProvider.MlDsa44.class));
+        IllegalStateException refused = assertThrows(IllegalStateException.class, () -> IyaXmlProvider.ours(uri, IyaXmlProvider.MlDsa44.class));
         assertTrue(refused.getMessage().contains("is registered in Santuario to")
                 && refused.getMessage().contains(IyaXmlProvider.MlDsa44.class.getName()), refused.getMessage());
+        for (String own : new String[] {"ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "slh-dsa-sha2-128s"}) {
+            IyaXmlProvider.ours(MORE_2026 + own);
+        }
+        assertThrows(IllegalStateException.class, () -> IyaXmlProvider.ours(MORE + "rsa-sha256"));
     }
 
     private static final String RSA_VECTOR = "outbound-vectors/xmlenc/enc-rsa__aes256-gcm__rsa-oaep-mgf1p";
