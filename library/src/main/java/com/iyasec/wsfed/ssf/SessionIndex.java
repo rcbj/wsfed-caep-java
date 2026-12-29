@@ -36,7 +36,7 @@ import java.util.Map;
  *
  * <p>An entry is forgotten when the assertion's session ends
  * ({@code SessionNotOnOrAfter}), when it has not been used for the idle
- * timeout, or when it is older than the absolute lifetime, all checked when
+ * timeout (off by default), or when it is older than the absolute lifetime, all checked when
  * it is read; no timer runs. {@link #active} is what marks it used.
  */
 public final class SessionIndex {
@@ -48,8 +48,12 @@ public final class SessionIndex {
             "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress");
     /** The namespace of the local session entries. */
     public static final String NAMESPACE = "wsfed-session";
-    /** The default idle timeout, 24 hours. */
-    public static final long DEFAULT_IDLE_TIMEOUT_MS = 86_400_000L;
+    /**
+     * The default idle timeout: 0, off. An entry the application never
+     * touches must still be found by a revocation event; an application that
+     * calls {@link #contains} on each request may turn it on.
+     */
+    public static final long DEFAULT_IDLE_TIMEOUT_MS = 0L;
     /** The default absolute lifetime, 30 days. */
     public static final long DEFAULT_ABSOLUTE_LIFETIME_MS = 2_592_000_000L;
     private static final long TOUCH_EVERY_MS = 60_000L;
@@ -82,7 +86,7 @@ public final class SessionIndex {
          * key, null with an application store keeps plaintext (one warning).
          */
         public CacheKeyProvider keys;
-        /** Forget an entry not used for this long; 0 is off. */
+        /** Forget an entry not used for this long; 0 (the default) is off. */
         public long idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS;
         /** Forget an entry this long after it was made; 0 is off. */
         public long absoluteLifetimeMs = DEFAULT_ABSOLUTE_LIFETIME_MS;

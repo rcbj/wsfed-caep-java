@@ -41,8 +41,8 @@ public final class Resolved {
      */
     public String ssfClientCertificate;
     public String ssfClientKey;
-    /** {@code tokenCache.idleTimeoutSec}: the session index forgets an entry unused this long; 0 is off. */
-    public long tokenCacheIdleTimeoutSec = 86_400;
+    /** {@code tokenCache.idleTimeoutSec}: the session index forgets an entry unused this long; 0 (the default) is off. */
+    public long tokenCacheIdleTimeoutSec = 0;
     /** {@code tokenCache.absoluteLifetimeSec}: the session index forgets an entry this old; 0 is off. */
     public long tokenCacheAbsoluteLifetimeSec = 2_592_000;
 

@@ -25,7 +25,7 @@ Nothing below needs configuration, an external service or a dependency.
 | Sealed entries: every value is an AES-256-GCM envelope (JDK `AES/GCM/NoPadding`), with a fresh 12-byte random nonce per write | on, for the library's own memory stores |
 | The key: 32 random bytes made when the cache or index is built, held only in that object's memory, never exported or printed | on |
 | Hashed slots: every key in a store is `base64url(HMAC-SHA-256(indexKey, namespace ‖ id))`, never the assertion id, session id, person, address or identity-provider session itself | on |
-| Lifetimes of index entries, checked when they are read | idle 24 hours, absolute 30 days |
+| Lifetimes of index entries, checked when they are read | absolute 30 days; idle timeout off |
 | Atomic inserts and updates (compare-and-set) | on, in the built-in store |
 | Redaction in `toString()` and error messages | on |
 | Wiping of plaintext and key bytes after use | on, where Java allows (below) |
@@ -35,10 +35,10 @@ Nothing below needs configuration, an external service or a dependency.
 
 | Option | Default | What it does |
 |---|---|---|
-| `tokenCache.idleTimeoutSec` (JSON) | `86400` | The session index forgets an entry not used for this long. `0` is off. |
+| `tokenCache.idleTimeoutSec` (JSON) | `0` (off) | The session index forgets an entry not used for this long. `0` is off. Opt-in. |
 | `tokenCache.absoluteLifetimeSec` (JSON) | `2592000` | The session index forgets an entry this long after the sign-in. `0` is off. |
 | `SessionIndex.Options.from(resolved)` | | The two lifetimes from the relying party's configuration. |
-| `SessionIndex.Options.idleTimeoutMs`, `.absoluteLifetimeMs` | 24 h, 30 days | The same in milliseconds, set in code. |
+| `SessionIndex.Options.idleTimeoutMs`, `.absoluteLifetimeMs` | 0 (off), 30 days | The same in milliseconds, set in code. |
 | `SessionIndex.Options.max`, `new SessionIndex(max)` | `100000` | The most sessions the default memory store holds; the oldest is forgotten past it. |
 | `SessionIndex.Options.store` | this process's memory | A `CacheStore` several processes share (opt-in). |
 | `SessionIndex.Options.keys` | a random key | A `CacheKeyProvider` for that shared store (opt-in). |
@@ -46,7 +46,9 @@ Nothing below needs configuration, an external service or a dependency.
 | `new MemoryReplayCache(store, keys)` | | The replay cache in a shared store, with its key provider (opt-in). |
 | `SignalsReceiver.Options.endOn` | `Events.DEFAULT_ENDING_EVENTS` | The events that end sessions. |
 
-The lifetimes are checked at the read. No timer runs. An expired entry is deleted and reported as no session. `SessionIndex.contains(localId)` (and `SignalsReceiver.isTracked`) marks the entry used, writing `lastUsedAt` back at most once a minute by compare-and-set. **Call it on each request.** It answers false when the session was ended by an event, has passed its assertion's `SessionNotOnOrAfter`, or has been idle or alive too long. An application that never calls it should set `tokenCache.idleTimeoutSec` to `0`, or the index forgets a session a day after sign-in and a later event finds nothing to end.
+The lifetimes are checked at the read. No timer runs. An expired entry is deleted and reported as no session. `SessionIndex.contains(localId)` (and `SignalsReceiver.isTracked`) marks the entry used, writing `lastUsedAt` back at most once a minute by compare-and-set. It answers false when the session was ended by an event, has passed its assertion's `SessionNotOnOrAfter`, is older than the absolute lifetime, or (when the idle timeout is on) has been idle too long.
+
+**The idle timeout is off by default.** The index exists so a revocation event can find a session, and many applications never ask the index about a session between sign-in and sign-out. With an idle timeout on, such a session would be forgotten after the timeout and a later event would find nothing to end. Turn it on (`tokenCache.idleTimeoutSec`, or `SessionIndex.Options.idleTimeoutMs`) only if the application calls `contains` / `isTracked` on each request.
 
 The replay cache keeps each assertion id until the assertion expires (its `NotOnOrAfter` or confirmation end, plus the clock skew). It applies no idle timeout or absolute lifetime: forgetting a live assertion early would accept it a second time.
 

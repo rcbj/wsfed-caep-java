@@ -241,15 +241,19 @@ class TokenCacheTest {
         base.put("replyUrl", "https://rp.test/wsfed");
         base.put("idpMetadata", "<EntityDescriptor/>");
         Resolved plain = Config.resolve(base, null);
-        assertEquals(86_400, plain.tokenCacheIdleTimeoutSec);
+        assertEquals(0, plain.tokenCacheIdleTimeoutSec, "the idle timeout is off by default");
         assertEquals(2_592_000, plain.tokenCacheAbsoluteLifetimeSec);
         Map<String, Object> set = new LinkedHashMap<>(base);
-        set.put("tokenCache", Map.of("idleTimeoutSec", 0, "absoluteLifetimeSec", 3600));
+        set.put("tokenCache", Map.of("idleTimeoutSec", 600, "absoluteLifetimeSec", 3600));
         Resolved chosen = Config.resolve(set, null);
-        assertEquals(0, chosen.tokenCacheIdleTimeoutSec, "0 is a legal value");
+        assertEquals(600, chosen.tokenCacheIdleTimeoutSec);
         assertEquals(3600, chosen.tokenCacheAbsoluteLifetimeSec);
         SessionIndex.Options options = SessionIndex.Options.from(chosen);
-        assertEquals(0, options.idleTimeoutMs);
+        assertEquals(600_000, options.idleTimeoutMs);
+        assertEquals(0, new SessionIndex.Options().idleTimeoutMs);
+        Map<String, Object> zero = new LinkedHashMap<>(base);
+        zero.put("tokenCache", Map.of("absoluteLifetimeSec", 0));
+        assertEquals(0, Config.resolve(zero, null).tokenCacheAbsoluteLifetimeSec, "0 is a legal value");
         assertEquals(3_600_000, options.absoluteLifetimeMs);
         Map<String, Object> negative = new LinkedHashMap<>(base);
         negative.put("tokenCache", Map.of("idleTimeoutSec", -5));
@@ -302,6 +306,41 @@ class TokenCacheTest {
                     assertEquals(!one.ended().contains(id), writer.isTracked(id), label + ": " + id + " in the writer's index");
                 }
             }
+        }
+    }
+
+    /**
+     * Under the defaults, a session the application never touched since a
+     * sign-in more than 24 hours ago is still found, and ended, by a
+     * revocation event received by another process.
+     */
+    @Test
+    void anUntouchedEntryIsStillRevokedAfterADayUnderTheDefaults() throws Exception {
+        try (SsfTest.Stub stub = SsfTest.Stub.start()) {
+            MemoryCacheStore backing = new MemoryCacheStore();
+            CacheKeyProvider keys = shared((byte) 51);
+            SessionIndex writerIndex = new SessionIndex(options(backing, keys));
+            SessionIndex pollerIndex = new SessionIndex(options(backing, keys));
+            SignalsReceiver writer = receiver(stub, writerIndex, null, new ArrayList<>());
+            List<List<String>> ended = new ArrayList<>();
+            SignalsReceiver poller = receiver(stub, pollerIndex, null, ended);
+            writer.track("L-old", SsfTest.login("ivan", null));
+            writer.track("L-other", SsfTest.login("judy", null));
+            // Back-date the sign-in by 25 hours, as a store would hold it a day later.
+            String slot = CacheSeal.slot(keys, SessionIndex.NAMESPACE, "L-old");
+            String raw = backing.get(slot);
+            Map<String, Object> entry = Json.object(Json.parse(new String(
+                    CacheSeal.open(keys, SessionIndex.NAMESPACE, slot, raw), StandardCharsets.UTF_8)));
+            long dayAgo = System.currentTimeMillis() - 25L * 3_600_000L;
+            entry.put("createdAt", dayAgo);
+            entry.put("lastUsedAt", dayAgo);
+            assertTrue(backing.compareAndSet(slot, raw, CacheSeal.seal(keys, SessionIndex.NAMESPACE, slot,
+                    Json.stringify(entry).getBytes(StandardCharsets.UTF_8))));
+            stub.set(Events.EVENT.get("account_disabled"), Map.of("format", "iss_sub", "iss", stub.url, "sub", "urn:uuid:ivan"), null, null, null);
+            poller.pollOnce();
+            assertEquals(List.of(List.of("L-old")), ended, "the untouched session was found");
+            assertFalse(writer.isTracked("L-old"));
+            assertTrue(writer.isTracked("L-other"));
         }
     }
 
