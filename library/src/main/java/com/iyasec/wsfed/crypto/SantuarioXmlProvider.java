@@ -90,6 +90,11 @@ public final class SantuarioXmlProvider implements XmlProvider {
         if (loaded.getEncryptionMethod() == null || !method.equals(loaded.getEncryptionMethod().getAlgorithm())) {
             throw new IllegalStateException("the EncryptedKey's method changed");
         }
+        // OAEP's parameters as Santuario loaded them, against the same lists the policy uses.
+        String digest = loaded.getEncryptionMethod().getDigestAlgorithm();
+        XmlPolicy.require(digest == null || XmlPolicy.OAEP_DIGESTS.contains(digest), "not an accepted OAEP digest");
+        String mgf = loaded.getEncryptionMethod().getMGFAlgorithm();
+        XmlPolicy.require(mgf == null || (XmlPolicy.RSA_OAEP.equals(method) && XmlPolicy.OAEP_MGFS.contains(mgf)), "not an accepted OAEP mask generation function");
         checkCipherData(loaded.getCipherData(), encryptedKey);
         Key out = cipher.decryptKey(loaded, contentAlgorithm);
         return out.getEncoded();

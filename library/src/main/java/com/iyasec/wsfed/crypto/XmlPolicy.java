@@ -24,6 +24,16 @@ final class XmlPolicy {
             "http://www.w3.org/TR/2001/REC-xml-c14n-20010315", "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments");
     static final String ENVELOPED = DSIG + "enveloped-signature";
     static final int MIN_RSA_BITS = 2048;
+    static final String RSA_OAEP_MGF1P = "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p";
+    static final String RSA_OAEP = "http://www.w3.org/2009/xmlenc11#rsa-oaep";
+    /** RSA-OAEP's DigestMethod: SHA-1 (the default), SHA-256, SHA-384 or SHA-512. */
+    static final Set<String> OAEP_DIGESTS = Set.of(
+            DSIG + "sha1", "http://www.w3.org/2001/04/xmlenc#sha256",
+            "http://www.w3.org/2001/04/xmldsig-more#sha384", "http://www.w3.org/2001/04/xmlenc#sha512");
+    /** xmlenc11#rsa-oaep's MGF: MGF1 with SHA-1 (the default), SHA-256, SHA-384 or SHA-512. */
+    static final Set<String> OAEP_MGFS = Set.of(
+            "http://www.w3.org/2009/xmlenc11#mgf1sha1", "http://www.w3.org/2009/xmlenc11#mgf1sha256",
+            "http://www.w3.org/2009/xmlenc11#mgf1sha384", "http://www.w3.org/2009/xmlenc11#mgf1sha512");
     private static final Map<String, Integer> CONTENT_KEY_LENGTHS = Map.of(
             "http://www.w3.org/2009/xmlenc11#aes128-gcm", 16, "http://www.w3.org/2009/xmlenc11#aes192-gcm", 24,
             "http://www.w3.org/2009/xmlenc11#aes256-gcm", 32, "http://www.w3.org/2001/04/xmlenc#aes128-cbc", 16,

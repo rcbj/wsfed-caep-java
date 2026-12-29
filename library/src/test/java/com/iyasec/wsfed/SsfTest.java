@@ -186,6 +186,66 @@ class SsfTest {
         }
     }
 
+    /**
+     * An Error thrown inside a poll (here from the request headers, which every call reads)
+     * reaches every waiter as an error, and the poll loop keeps polling afterwards.
+     */
+    @Test
+    void anErrorInAPollReachesTheWaitersAndTheLoopGoesOn() throws Exception {
+        try (Stub stub = Stub.start()) {
+            java.util.concurrent.atomic.AtomicBoolean inject = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+            SignalsReceiver.Options options = quiet();
+            options.pollIntervalMs = 50;
+            options.headers = () -> {
+                if (inject.get()) {
+                    entered.countDown();
+                    try {
+                        release.await();
+                    } catch (InterruptedException err) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (inject.getAndSet(false)) throw new AssertionError("injected");
+                }
+                return Map.of();
+            };
+            SignalsReceiver receiver = new SignalsReceiver(stub.url, (ids, event) -> { }, options);
+            receiver.start();
+            try {
+                inject.set(true);
+                java.util.concurrent.ExecutorService pool = Executors.newFixedThreadPool(2);
+                List<java.util.concurrent.Future<Throwable>> waiters = new ArrayList<>();
+                for (int i = 0; i < 2; i++) {
+                    waiters.add(pool.submit(() -> {
+                        try {
+                            receiver.pollOnce();
+                            return null;
+                        } catch (Throwable err) {
+                            return err;
+                        }
+                    }));
+                }
+                assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS), "a poll reached the headers");
+                Thread.sleep(300);
+                release.countDown();
+                for (java.util.concurrent.Future<Throwable> waiter : waiters) {
+                    Throwable got = waiter.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                    assertTrue(got instanceof WsFedError, "a waiter got " + got);
+                    assertEquals("ssf", ((WsFedError) got).code);
+                    assertTrue(got.getCause() instanceof AssertionError, "the cause is the Error: " + got.getCause());
+                }
+                pool.shutdown();
+                int before = stub.polls.get();
+                long until = System.currentTimeMillis() + 10_000;
+                while (stub.polls.get() <= before + 1 && System.currentTimeMillis() < until) Thread.sleep(50);
+                assertTrue(stub.polls.get() > before + 1, "the poll loop kept polling after the Error");
+            } finally {
+                receiver.stop();
+            }
+        }
+    }
+
     @Test
     void refusesATransmitterWithoutPollDelivery() throws Exception {
         try (Stub stub = Stub.startWithoutPoll()) {

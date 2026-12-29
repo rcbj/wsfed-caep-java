@@ -163,6 +163,20 @@ class XmlProviderPolicyTest {
         assertThrows(IllegalStateException.class, () -> IyaXmlProvider.ours(MORE + "rsa-sha256"));
     }
 
+    /** Santuario on its own, with no check of this library's: what a decoy would give if nothing stopped it. */
+    private static byte[] santuarioAloneDecrypts(Element encryptedData, byte[] contentKey) throws Exception {
+        org.apache.xml.security.encryption.XMLCipher cipher = org.apache.xml.security.encryption.XMLCipher.getInstance();
+        cipher.init(org.apache.xml.security.encryption.XMLCipher.DECRYPT_MODE, new SecretKeySpec(contentKey, "AES"));
+        return cipher.decryptToByteArray(encryptedData);
+    }
+
+    private static byte[] santuarioAloneUnwraps(Element encryptedKey, RecipientKey key) throws Exception {
+        org.apache.xml.security.encryption.XMLCipher cipher = org.apache.xml.security.encryption.XMLCipher.getInstance();
+        cipher.init(org.apache.xml.security.encryption.XMLCipher.UNWRAP_MODE, key.jdk());
+        org.apache.xml.security.encryption.EncryptedKey loaded = cipher.loadEncryptedKey(encryptedKey.getOwnerDocument(), encryptedKey);
+        return cipher.decryptKey(loaded, GCM256).getEncoded();
+    }
+
     private static final String RSA_VECTOR = "outbound-vectors/xmlenc/enc-rsa__aes256-gcm__rsa-oaep-mgf1p";
 
     private static byte[] contentKey(Element encryptedData, RecipientKey key) throws Exception {
@@ -199,6 +213,20 @@ class XmlProviderPolicyTest {
         assertThrows(IllegalArgumentException.class, () -> SantuarioXmlProvider.INSTANCE.decrypt(data, XENC + "tripledes-cbc", content, true));
     }
 
+    @Test
+    void santuarioUnwrapsOnlyAcceptedOaepParameters() throws Exception {
+        Map<String, Object> v = vector(RSA_VECTOR);
+        RecipientKey key = recipient(v, "RSA");
+        String xml = String.valueOf(v.get("encrypted_xml"));
+        String sha1 = "<ds:DigestMethod xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" Algorithm=\"http://www.w3.org/2000/09/xmldsig#sha1\"/>";
+        assertTrue(xml.contains(sha1));
+        String md5 = xml.replace(sha1, sha1.replace("http://www.w3.org/2000/09/xmldsig#sha1", "http://www.w3.org/2001/04/xmldsig-more#md5"));
+        assertThrows(IllegalArgumentException.class, () -> SantuarioXmlProvider.INSTANCE.unwrapKey(first(parse(md5), XENC, "EncryptedKey"), key, GCM256, 32));
+        String mgf = xml.replace(sha1, sha1 + "<xenc11:MGF xmlns:xenc11=\"http://www.w3.org/2009/xmlenc11#\" Algorithm=\"http://www.w3.org/2009/xmlenc11#mgf1sha256\"/>");
+        assertThrows(IllegalArgumentException.class, () -> SantuarioXmlProvider.INSTANCE.unwrapKey(first(parse(mgf), XENC, "EncryptedKey"), key, GCM256, 32),
+                "rsa-oaep-mgf1p takes no MGF");
+    }
+
     /**
      * A decoy aes256-cbc EncryptionMethod first in the EncryptedData, and a CipherValue that
      * really is that CBC encryption under the same content key last: read by position, the
@@ -218,6 +246,8 @@ class XmlProviderPolicyTest {
                 + xml.substring(start, end) + DECOY + "<xenc:CipherData><xenc:CipherValue>" + cbc + "</xenc:CipherValue></xenc:CipherData></x:Decoy>"
                 + xml.substring(end);
         Element data = first(parse(decoyed), XENC, "EncryptedData");
+        assertEquals(decoyPlain, new String(santuarioAloneDecrypts(first(parse(decoyed), XENC, "EncryptedData"), content), StandardCharsets.UTF_8),
+                "Santuario alone decrypts the decoy");
         IllegalStateException refused = assertThrows(IllegalStateException.class, () -> SantuarioXmlProvider.INSTANCE.decrypt(data, GCM256, content, true));
         assertTrue(refused.getMessage().contains("method"), refused.getMessage());
     }
@@ -233,6 +263,8 @@ class XmlProviderPolicyTest {
         int end = xml.lastIndexOf("</xenc:EncryptedData>");
         String decoyed = xml.substring(0, end) + DECOY + "<xenc:CipherData><xenc:CipherValue>" + gcm + "</xenc:CipherValue></xenc:CipherData></x:Decoy>" + xml.substring(end);
         Element data = first(parse(decoyed), XENC, "EncryptedData");
+        assertEquals("<decoy/>", new String(santuarioAloneDecrypts(first(parse(decoyed), XENC, "EncryptedData"), content), StandardCharsets.UTF_8),
+                "Santuario alone decrypts the decoy");
         IllegalStateException refused = assertThrows(IllegalStateException.class, () -> SantuarioXmlProvider.INSTANCE.decrypt(data, GCM256, content, false));
         assertTrue(refused.getMessage().contains("not the element's own"), refused.getMessage());
     }
@@ -251,6 +283,8 @@ class XmlProviderPolicyTest {
         String method = xml.substring(0, keyStart) + DECOY + "<xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#rsa-oaep\"/></x:Decoy>"
                 + xml.substring(keyStart);
         Element withMethod = first(parse(method), XENC, "EncryptedKey");
+        byte[] real = contentKey(first(parse(xml), XENC, "EncryptedData"), key);
+        assertArrayEquals(real, santuarioAloneUnwraps(first(parse(method), XENC, "EncryptedKey"), key), "Santuario alone unwraps with the decoy method");
         IllegalStateException refusedMethod = assertThrows(IllegalStateException.class,
                 () -> SantuarioXmlProvider.INSTANCE.unwrapKey(withMethod, key, GCM256, 32));
         assertTrue(refusedMethod.getMessage().contains("method"), refusedMethod.getMessage());
@@ -266,6 +300,7 @@ class XmlProviderPolicyTest {
         String data = xml.substring(0, keyEnd) + DECOY + "<xenc:CipherData><xenc:CipherValue>" + wrapped + "</xenc:CipherValue></xenc:CipherData></x:Decoy>"
                 + xml.substring(keyEnd);
         Element withData = first(parse(data), XENC, "EncryptedKey");
+        assertArrayEquals(other, santuarioAloneUnwraps(first(parse(data), XENC, "EncryptedKey"), key), "Santuario alone unwraps the decoy key");
         IllegalStateException refusedData = assertThrows(IllegalStateException.class,
                 () -> SantuarioXmlProvider.INSTANCE.unwrapKey(withData, key, GCM256, 32));
         assertTrue(refusedData.getMessage().contains("not the element's own"), refusedData.getMessage());

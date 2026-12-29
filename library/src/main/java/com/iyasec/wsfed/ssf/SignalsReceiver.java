@@ -313,6 +313,15 @@ public final class SignalsReceiver {
             reportPepStream(EventStream.DOWN);
             flight.error = err;
             throw err;
+        } catch (Throwable err) {
+            // Anything else a poll throws still reaches every waiter as an error, and the
+            // stream is reported down; a VirtualMachineError is rethrown as it is.
+            Caught.error(err);
+            reportPepStream(EventStream.DOWN);
+            WsFedError wrapped = new WsFedError("ssf", "the poll failed: " + err, err);
+            flight.error = wrapped;
+            if (err instanceof VirtualMachineError vm) throw vm;
+            throw wrapped;
         } finally {
             synchronized (pollLock) {
                 if (inflight == flight) inflight = null;
@@ -326,7 +335,14 @@ public final class SignalsReceiver {
             long delay = pollIntervalMs;
             try {
                 if (pollOnce()) delay = 0;
-            } catch (Exception err) {
+            } catch (VirtualMachineError err) {
+                // The one kind the loop does not survive: stop, say so, and let it through.
+                Caught.error(err);
+                running = false;
+                reportPepStream(EventStream.DOWN);
+                log.error("ssf: the poll loop stopped: " + err);
+                throw err;
+            } catch (Throwable err) {
                 Caught.warn(err);
                 log.warn("ssf: poll failed: " + err.getMessage());
                 delay = Math.min(pollIntervalMs * 4L, 60_000);
