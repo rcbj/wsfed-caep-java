@@ -25,7 +25,6 @@ import java.security.spec.ECPoint;
 import java.security.spec.ECPublicKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.Map;
 import java.util.Set;
 import org.bouncycastle.crypto.digests.SHAKEDigest;
@@ -329,10 +328,8 @@ public final class IyaJoseProvider implements JoseProvider {
     }
 
     private static byte[] b64u(Object value) {
-        if (!(value instanceof String text) || !text.matches("[A-Za-z0-9_-]*")) {
-            throw new IllegalArgumentException("a key member is not base64url");
-        }
-        return Base64.getUrlDecoder().decode(text);
+        if (!(value instanceof String text)) throw new IllegalArgumentException("a key member is not base64url");
+        return Base64Url.decode(text);
     }
 
     private static String text(Object value) {

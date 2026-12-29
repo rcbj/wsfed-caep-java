@@ -11,7 +11,6 @@ import com.iyasec.wsfed.crypto.JoseVerifiers;
 import com.nimbusds.jwt.SignedJWT;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
@@ -95,9 +94,8 @@ public final class Jws {
     }
 
     private static byte[] b64(String value, String what) {
-        if (!value.matches("[A-Za-z0-9_-]*")) throw new WsFedError("signature", "the SET's " + what + " is not base64url");
         try {
-            return Base64.getUrlDecoder().decode(value);
+            return com.iyasec.wsfed.crypto.Base64Url.decode(value);
         } catch (IllegalArgumentException err) {
             Caught.error(err);
             throw new WsFedError("signature", "the SET's " + what + " is not base64url", err);

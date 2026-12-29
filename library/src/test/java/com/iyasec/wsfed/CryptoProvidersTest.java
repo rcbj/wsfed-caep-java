@@ -145,6 +145,56 @@ class CryptoProvidersTest {
         assertThrows(WsFedError.class, () -> Jws.verify(token, List.of(jwk)));
     }
 
+    /**
+     * Base64url segments are decoded strictly: a last character that differs only in its
+     * unused bits encodes the same octets and is refused, in every segment and in a JWK
+     * member, through both providers.
+     */
+    @Test
+    void base64urlSegmentsAreDecodedStrictly() {
+        int refused = 0;
+        for (String file : List.of("ES256", "RS256", "ES256K", "ML-DSA-44", "EdDSA-ed25519", "ML-DSA-44-ES256-draft07")) {
+            Map<String, Object> vector = SignatureVectorsTest.load("jws/" + file + ".json");
+            String token = String.valueOf(vector.get("token"));
+            List<Map<String, Object>> keys = SignatureVectorsTest.keys(vector);
+            assertEquals(SignatureVectorsTest.map(vector.get("payload")).get("jti"), Jws.verify(token, keys).payload.get("jti"), file);
+            String[] parts = token.split("\\.");
+            for (int segment = 0; segment < 3; segment++) {
+                String other = sameOctetsOtherText(parts[segment]);
+                if (other == null) continue;
+                String[] changed = parts.clone();
+                changed[segment] = other;
+                String bad = String.join(".", changed);
+                assertThrows(WsFedError.class, () -> Jws.verify(bad, keys), file + " segment " + segment);
+                refused++;
+            }
+            for (String member : List.of("x", "y", "n", "e", "pub")) {
+                Object value = keys.get(0).get(member);
+                String other = value instanceof String text ? sameOctetsOtherText(text) : null;
+                if (other == null) continue;
+                Map<String, Object> key = new java.util.LinkedHashMap<>(keys.get(0));
+                key.put(member, other);
+                assertThrows(WsFedError.class, () -> Jws.verify(token, List.of(key)), file + " JWK " + member);
+                refused++;
+            }
+        }
+        assertTrue(refused >= 8, "only " + refused + " non-canonical encodings were tried");
+    }
+
+    /** @return the same octets with another last character, or null when the length leaves no unused bits */
+    private static String sameOctetsOtherText(String text) {
+        if (text.length() % 4 == 0) return null;
+        byte[] octets = java.util.Base64.getUrlDecoder().decode(text);
+        String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        String head = text.substring(0, text.length() - 1);
+        for (char c : alphabet.toCharArray()) {
+            String candidate = head + c;
+            if (candidate.equals(text)) continue;
+            if (java.util.Arrays.equals(java.util.Base64.getUrlDecoder().decode(candidate), octets)) return candidate;
+        }
+        return null;
+    }
+
     private static byte[] unsigned(java.math.BigInteger value) {
         byte[] raw = value.toByteArray();
         return raw[0] == 0 ? java.util.Arrays.copyOfRange(raw, 1, raw.length) : raw;

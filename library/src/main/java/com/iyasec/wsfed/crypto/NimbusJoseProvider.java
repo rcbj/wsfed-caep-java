@@ -43,6 +43,14 @@ public final class NimbusJoseProvider implements JoseProvider {
     public Key importKey(Map<String, ?> jwk, String alg) {
         try {
             String kty = String.valueOf(jwk.get("kty"));
+            // Nimbus's Base64URL ignores the unused bits of the last character; the key's
+            // members must be the one canonical encoding before Nimbus reads them.
+            for (String member : "RSA".equals(kty) ? new String[] {"n", "e"} : new String[] {"x", "y"}) {
+                if (!Base64Url.isCanonical(jwk.get(member))) {
+                    Caught.warn(new IllegalArgumentException("the JWK member " + member + " is not base64url"));
+                    return null;
+                }
+            }
             if ("RSA".equals(kty)) {
                 // Only the public members: a JWK's other members (x5c, key_ops) are not this check's business.
                 RSAPublicKey key = RSAKey.parse(members(jwk, "kty", "n", "e")).toRSAPublicKey();
