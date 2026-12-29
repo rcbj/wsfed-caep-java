@@ -55,6 +55,7 @@ public final class SignalsReceiver {
         public SessionIndex sessionIndex;
         public String subjectAttribute;
         public String description;
+        /** Milliseconds between polls; must be positive. After a failed poll the wait is longer, and at least {@link #MIN_BACKOFF_MS}. */
         public int pollIntervalMs = 5000;
         public int maxEvents = 50;
         public Log log;
@@ -123,6 +124,8 @@ public final class SignalsReceiver {
             throw new WsFedError("config", "transmitter must be an http(s) URL");
         }
         Options opts = options == null ? new Options() : options;
+        if (opts.pollIntervalMs <= 0) throw new WsFedError("config", "pollIntervalMs must be a positive number of milliseconds");
+        if (opts.maxEvents <= 0) throw new WsFedError("config", "maxEvents must be a positive number");
         this.transmitter = transmitter.endsWith("/") ? transmitter.substring(0, transmitter.length() - 1) : transmitter;
         this.onEnd = onEnd;
         this.tls = opts.tls;
@@ -330,6 +333,15 @@ public final class SignalsReceiver {
         }
     }
 
+    /** The shortest wait after a failed poll, whatever {@code pollIntervalMs} is. */
+    public static final long MIN_BACKOFF_MS = 1000;
+    private static final long MAX_BACKOFF_MS = 60_000;
+
+    /** The wait after a failed poll: four intervals, at most a minute, and never under {@link #MIN_BACKOFF_MS} or one interval. */
+    public static long backoff(long interval) {
+        return Math.max(MIN_BACKOFF_MS, Math.max(interval, Math.min(interval * 4L, MAX_BACKOFF_MS)));
+    }
+
     private void loop() {
         while (running && !Thread.currentThread().isInterrupted()) {
             long delay = pollIntervalMs;
@@ -345,14 +357,17 @@ public final class SignalsReceiver {
             } catch (Throwable err) {
                 Caught.warn(err);
                 log.warn("ssf: poll failed: " + err.getMessage());
-                delay = Math.min(pollIntervalMs * 4L, 60_000);
+                delay = backoff(pollIntervalMs);
             }
             if (!running) return;
             try {
-                Thread.sleep(delay);
+                Thread.sleep(Math.max(0L, delay));
             } catch (InterruptedException err) {
                 Caught.warn(err);
                 return;
+            } catch (RuntimeException err) {
+                // Nothing here should throw; if it does, the loop still goes on.
+                Caught.warn(err);
             }
         }
     }

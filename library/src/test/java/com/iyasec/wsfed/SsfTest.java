@@ -214,28 +214,37 @@ class SsfTest {
             receiver.start();
             try {
                 inject.set(true);
-                java.util.concurrent.ExecutorService pool = Executors.newFixedThreadPool(2);
-                List<java.util.concurrent.Future<Throwable>> waiters = new ArrayList<>();
+                assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS), "a poll reached the headers");
+                // The poll in flight is now held, so each pollOnce below joins it as a waiter.
+                java.util.concurrent.CountDownLatch joining = new java.util.concurrent.CountDownLatch(2);
+                List<Throwable> got = java.util.Collections.synchronizedList(new ArrayList<>());
+                List<Thread> waiters = new ArrayList<>();
                 for (int i = 0; i < 2; i++) {
-                    waiters.add(pool.submit(() -> {
+                    Thread waiter = new Thread(() -> {
+                        joining.countDown();
                         try {
                             receiver.pollOnce();
-                            return null;
+                            got.add(null);
                         } catch (Throwable err) {
-                            return err;
+                            got.add(err);
                         }
-                    }));
+                    }, "ssf-test-waiter-" + i);
+                    waiters.add(waiter);
+                    waiter.start();
                 }
-                assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS), "a poll reached the headers");
-                Thread.sleep(300);
+                assertTrue(joining.await(10, java.util.concurrent.TimeUnit.SECONDS), "both waiters started");
+                // Parked means waiting on the flight's latch: no fixed sleep.
+                long parkedBy = System.currentTimeMillis() + 10_000;
+                while (waiters.stream().anyMatch(t -> t.getState() != Thread.State.WAITING) && System.currentTimeMillis() < parkedBy) Thread.sleep(5);
+                assertTrue(waiters.stream().allMatch(t -> t.getState() == Thread.State.WAITING), "both callers wait on the poll in flight");
                 release.countDown();
-                for (java.util.concurrent.Future<Throwable> waiter : waiters) {
-                    Throwable got = waiter.get(10, java.util.concurrent.TimeUnit.SECONDS);
-                    assertTrue(got instanceof WsFedError, "a waiter got " + got);
-                    assertEquals("ssf", ((WsFedError) got).code);
-                    assertTrue(got.getCause() instanceof AssertionError, "the cause is the Error: " + got.getCause());
+                for (Thread waiter : waiters) waiter.join(10_000);
+                assertEquals(2, got.size());
+                for (Throwable err : got) {
+                    assertTrue(err instanceof WsFedError, "a waiter got " + err);
+                    assertEquals("ssf", ((WsFedError) err).code);
+                    assertTrue(err.getCause() instanceof AssertionError, "the cause is the Error: " + err.getCause());
                 }
-                pool.shutdown();
                 int before = stub.polls.get();
                 long until = System.currentTimeMillis() + 10_000;
                 while (stub.polls.get() <= before + 1 && System.currentTimeMillis() < until) Thread.sleep(50);
@@ -244,6 +253,32 @@ class SsfTest {
                 receiver.stop();
             }
         }
+    }
+
+    @Test
+    void aPollIntervalOrBatchThatIsNotPositiveIsRefused() {
+        for (int interval : new int[] {0, -1, Integer.MIN_VALUE}) {
+            SignalsReceiver.Options options = quiet();
+            options.pollIntervalMs = interval;
+            WsFedError refused = assertThrows(WsFedError.class, () -> new SignalsReceiver("http://127.0.0.1:9", (ids, event) -> { }, options));
+            assertEquals("config", refused.code);
+            assertTrue(refused.getMessage().contains("pollIntervalMs"), refused.getMessage());
+        }
+        SignalsReceiver.Options options = quiet();
+        options.maxEvents = 0;
+        assertThrows(WsFedError.class, () -> new SignalsReceiver("http://127.0.0.1:9", (ids, event) -> { }, options));
+        SignalsReceiver.Options fine = quiet();
+        fine.pollIntervalMs = 1;
+        new SignalsReceiver("http://127.0.0.1:9", (ids, event) -> { }, fine);
+    }
+
+    @Test
+    void theWaitAfterAFailedPollIsBounded() {
+        assertEquals(SignalsReceiver.MIN_BACKOFF_MS, SignalsReceiver.backoff(1));
+        assertEquals(SignalsReceiver.MIN_BACKOFF_MS, SignalsReceiver.backoff(50));
+        assertEquals(20_000, SignalsReceiver.backoff(5_000));
+        assertEquals(60_000, SignalsReceiver.backoff(30_000));
+        assertEquals(120_000, SignalsReceiver.backoff(120_000));
     }
 
     @Test
