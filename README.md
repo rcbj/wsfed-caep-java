@@ -63,13 +63,17 @@ The section is off unless present. A section without `mode` is `local`. `pdpUrl`
 One `RelyingParty`, one `SignalsReceiver` and one `SessionIndex` are meant to be shared by every request thread of an application, and by the receiver's poll thread.
 
 - `RelyingParty` may be shared. `login`, `handleReply`, `metadata`, `logout`, `decide` and `decideSession` may be called from any number of threads at once. Its identity-provider metadata is published through a volatile field, so `refreshMetadata` may run beside them.
-- `MemoryReplayCache` may be shared. `checkAndRecord` is one atomic step: of several threads presenting the same assertion id at once, exactly one is accepted and the others get the `replay` error.
-- `SessionIndex` may be shared. Every method holds the index's lock; lookups return a copy.
+- `MemoryReplayCache` may be shared. `checkAndRecord` is one compare-and-set: of several threads presenting the same assertion id at once, exactly one is accepted and the others get the `replay` error. Over a `CacheStore` several processes share, the same holds across processes when the store's `compareAndSet` is atomic.
+- `SessionIndex` may be shared. Every change is a compare-and-set on its store; lookups return a copy.
 - `SignalsReceiver` may be shared. `track`, `untrack`, `isTracked`, `pollOnce`, `subjectsHealth` and `on` may be called from request threads while the poll thread runs. A session's index change and the Add or Remove Subject call it decides are made under one lock, so a sign-in racing the same person's last sign-out leaves the transmitter's subject list as the index is. `start` and `stop` are serialised: concurrent starts create one stream and one poll thread, and once `stop` returns nothing polls until the next `start`. Overlapping `pollOnce` calls share one poll.
 - `WsFedLogin`, `LoginRequest`, `SignalEvent` and `SessionIndex.Session` are values for one request or one event. Do not change one while another thread reads it.
 - The demo builds its one `App` before its server listens (a failed build is retried once for all threads by the next request) and serves requests on a thread pool. Its sessions map is concurrent, and each browser's session is its own `wsfed_caep_java_sid` cookie. A browser holds one session: a sign-in request makes at most one session however many replies to it arrive at once (the others redirect without a cookie), and signing in again ends and untracks the browser's previous session. Every Shared Signals event is shown to every signed-in user, but a session-revoked event ends only the sessions of the person or email it names.
 
 The `Concurrency*` tests in `library/src/test` and `demo/src/test` hold these: eight people signing in at once, one assertion posted by eight threads, the stores under concurrent add, find and remove, a session-revoked for one person among several, Add Subject racing Remove Subject, polls racing `stop`, and eight browsers on the demo's own server.
+
+## The replay cache and the session index
+
+Both are sealed with AES-256-GCM under a random in-memory key and keyed by HMAC-SHA-256 slots, never by an assertion id, session id, person or address. Index entries have an absolute lifetime (30 days) and an opt-in idle timeout (off by default), checked at the read (`tokenCache.absoluteLifetimeSec`, `tokenCache.idleTimeoutSec`, `0` is off). Shared Signals events remove sessions through the store. `credential-change`, `token-claims-change` and `identifier-changed` end sessions only when they are named in `endOn`. A store several processes share and its key provider are opt-in. See [The replay cache and the session index](docs/token-cache.md).
 
 ## Signature and encryption algorithms
 

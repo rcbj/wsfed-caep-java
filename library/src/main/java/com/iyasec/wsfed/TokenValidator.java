@@ -214,7 +214,7 @@ public final class TokenValidator {
         }
         long keepMs = Math.max(confirmedUntil.toEpochMilli(), notOnOrAfter == null ? 0 : notOnOrAfter.toEpochMilli()) + skew;
         boolean recorded = ctx.replayCache.checkAndRecord(ctx.idpEntityId + " " + assertionId, Instant.ofEpochMilli(keepMs));
-        if (recorded) throw new WsFedError("replay", "the assertion " + assertionId + " has been accepted before");
+        if (recorded) throw new WsFedError("replay", "the assertion has been accepted before");
         WsFedLogin login = new WsFedLogin();
         login.nameId = Xmls.text(nameId);
         login.authnInstant = authnInstant;
