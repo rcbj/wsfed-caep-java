@@ -127,16 +127,19 @@ class CryptoProvidersTest {
 
     @Test
     void aRsaJwkUnder2048BitsVerifiesNothing() throws Exception {
-        java.security.KeyPairGenerator generator = java.security.KeyPairGenerator.getInstance("RSA");
-        generator.initialize(1024);
-        java.security.KeyPair pair = generator.generateKeyPair();
-        java.security.interfaces.RSAPublicKey pub = (java.security.interfaces.RSAPublicKey) pair.getPublic();
+        // TestKeys, as DecryptionSettingsTest does: the point is a key that is too small.
+        TestKeys.Generated small = TestKeys.generate("rsa", 1024);
+        java.security.KeyFactory rsa = java.security.KeyFactory.getInstance("RSA");
+        java.security.interfaces.RSAPublicKey pub = (java.security.interfaces.RSAPublicKey) rsa.generatePublic(
+                new java.security.spec.X509EncodedKeySpec(small.subjectPublicKeyInfo()));
+        java.security.PrivateKey priv = rsa.generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(
+                java.util.Base64.getMimeDecoder().decode(small.privateKeyPem().replaceAll("-----[A-Z ]+-----", ""))));
         java.util.Base64.Encoder b64 = java.util.Base64.getUrlEncoder().withoutPadding();
         Map<String, Object> jwk = Map.of("kty", "RSA", "kid", "small",
                 "n", b64.encodeToString(unsigned(pub.getModulus())), "e", b64.encodeToString(unsigned(pub.getPublicExponent())));
         String input = b64.encodeToString("{\"alg\":\"RS256\",\"kid\":\"small\"}".getBytes()) + "." + b64.encodeToString("{\"a\":1}".getBytes());
         java.security.Signature signer = java.security.Signature.getInstance("SHA256withRSA");
-        signer.initSign(pair.getPrivate());
+        signer.initSign(priv);
         signer.update(input.getBytes());
         String token = input + "." + b64.encodeToString(signer.sign());
         assertThrows(WsFedError.class, () -> Jws.verify(token, List.of(jwk)));

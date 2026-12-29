@@ -48,8 +48,9 @@ import org.w3c.dom.Node;
  *
  * <p>This class is the policy: the allow-lists, the key type each method needs, the shape
  * of the ECDH-ES and ML-KEM parameters, a CipherValue and never a CipherReference, the one
- * error. Apache Santuario's {@code XMLCipher} decrypts (RSA-OAEP, ECDH-ES with ConcatKDF and
- * AES key wrap, AES-GCM and AES-CBC); ML-KEM with HKDF is this library's own
+ * error. Apache Santuario's {@code XMLCipher} decrypts RSA-OAEP key transport and the content
+ * (AES-GCM, AES-CBC); ML-KEM with HKDF, and ECDH-ES with ConcatKDF and AES key wrap (which
+ * Santuario 4.0.4 refuses in the form iya-sts sends), are this library's own
  * ({@code crypto.IyaXmlProvider}), chosen by {@code crypto.AlgorithmTable}.
  */
 public final class XmlEncryption {

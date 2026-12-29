@@ -18,7 +18,15 @@ import org.apache.xml.security.algorithms.SignatureAlgorithm;
 import org.apache.xml.security.algorithms.SignatureAlgorithmSpi;
 import org.apache.xml.security.signature.XMLSignatureException;
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
+import java.math.BigInteger;
 import org.bouncycastle.crypto.Digest;
+import org.bouncycastle.crypto.agreement.ECDHBasicAgreement;
+import org.bouncycastle.crypto.engines.AESEngine;
+import org.bouncycastle.crypto.engines.RFC3394WrapEngine;
+import org.bouncycastle.crypto.params.ECNamedDomainParameters;
+import org.bouncycastle.crypto.params.ECPrivateKeyParameters;
+import org.bouncycastle.crypto.params.ECPublicKeyParameters;
+import org.bouncycastle.crypto.params.KeyParameter;
 import org.bouncycastle.crypto.digests.SHA256Digest;
 import org.bouncycastle.crypto.digests.SHA384Digest;
 import org.bouncycastle.crypto.digests.SHA512Digest;
@@ -41,14 +49,25 @@ import org.w3c.dom.Node;
  *       signature value is checked here (pure, empty context, on Bouncy Castle's
  *       lightweight API);</li>
  *   <li>ML-KEM-512/768/1024 key transport with HKDF: the HKDF output is the content key,
- *       which Santuario then decrypts the content with.</li>
+ *       which Santuario then decrypts the content with;</li>
+ *   <li>ECDH-ES with ConcatKDF and AES key wrap. Santuario 4.0.4 supports it, but refuses the
+ *       empty ConcatKDF bit string iya-sts sends ({@code PartyUInfo="00"}: "Key derivation
+ *       parameter 00 is too short"), so it fails the interoperability vectors and stays here.</li>
  * </ul>
  */
 public final class IyaXmlProvider implements XmlProvider {
     static final IyaXmlProvider INSTANCE = new IyaXmlProvider();
 
     private static final String MORE_2026 = "http://www.w3.org/2026/08/xmldsig-more#";
+    static final String XENC = "http://www.w3.org/2001/04/xmlenc#";
     static final String XENC11 = "http://www.w3.org/2009/xmlenc11#";
+    static final String DS = "http://www.w3.org/2000/09/xmldsig#";
+    static final String DSIG11 = "http://www.w3.org/2009/xmldsig11#";
+    private static final Map<String, Integer> WRAPS = Map.of(XENC + "kw-aes128", 16, XENC + "kw-aes192", 24, XENC + "kw-aes256", 32);
+    private static final Map<String, String> DIGESTS = Map.of(
+        XENC + "sha256", "SHA-256",
+        "http://www.w3.org/2001/04/xmldsig-more#sha384", "SHA-384",
+        XENC + "sha512", "SHA-512");
     static final String DSIG_MORE_2021 = "http://www.w3.org/2021/04/xmldsig-more#";
     static final String HKDF = DSIG_MORE_2021 + "hkdf";
     private static final Map<String, String> PRFS = Map.of(
@@ -72,6 +91,10 @@ public final class IyaXmlProvider implements XmlProvider {
             SignatureAlgorithm.register(MORE_2026 + "ml-dsa-65", MlDsa65.class);
             SignatureAlgorithm.register(MORE_2026 + "ml-dsa-87", MlDsa87.class);
             SignatureAlgorithm.register(MORE_2026 + "slh-dsa-sha2-128s", SlhDsaSha2128s.class);
+        } catch (org.apache.xml.security.exceptions.AlgorithmAlreadyRegisteredException err) {
+            // Santuario's registry outlives this class when the library is loaded a second
+            // time in one JVM (another class loader): the methods are already there.
+            Caught.warn(err);
         } catch (Exception err) {
             Caught.error(err);
             throw new IllegalStateException("the post-quantum XML signature methods cannot be registered", err);
@@ -85,11 +108,15 @@ public final class IyaXmlProvider implements XmlProvider {
         return SantuarioXmlProvider.INSTANCE.verify(signature, signed, key);
     }
 
-    /** ML-KEM decapsulation, then HKDF (no salt, Info "<kem URI>|<content URI>"). */
+    /**
+     * ML-KEM decapsulation then HKDF (no salt, Info "<kem URI>|<content URI>"), or ECDH-ES
+     * with ConcatKDF then AES key unwrap.
+     */
     @Override
-    public byte[] unwrapKey(Element encryptedKey, RecipientKey key, String contentAlg, int keyLength) {
-        Element method = child(encryptedKey, "http://www.w3.org/2001/04/xmlenc#", "EncryptionMethod");
+    public byte[] unwrapKey(Element encryptedKey, RecipientKey key, String contentAlg, int keyLength) throws Exception {
+        Element method = child(encryptedKey, XENC, "EncryptionMethod");
         String alg = method == null ? "" : method.getAttribute("Algorithm");
+        if (WRAPS.containsKey(alg)) return ecdhEs(encryptedKey, key, alg);
         Element kdf = child(method, XENC11, "KeyDerivationMethod");
         if (kdf == null || !HKDF.equals(kdf.getAttribute("Algorithm"))) fail("the ML-KEM key derivation must be " + HKDF);
         Element params = child(kdf, DSIG_MORE_2021, "HKDFParams");
@@ -104,8 +131,7 @@ public final class IyaXmlProvider implements XmlProvider {
         if (!(key.parameter() instanceof MLKEMPrivateKeyParameters dk)) {
             throw new IllegalStateException("not an ML-KEM key");
         }
-        byte[] cipherValue = base64(text(child(child(encryptedKey, "http://www.w3.org/2001/04/xmlenc#", "CipherData"),
-                "http://www.w3.org/2001/04/xmlenc#", "CipherValue")));
+        byte[] cipherValue = base64(text(child(child(encryptedKey, XENC, "CipherData"), XENC, "CipherValue")));
         if (cipherValue.length != kemCiphertextLength(dk.getParameters())) throw new IllegalArgumentException("ML-KEM ciphertext length");
         byte[] secret = new MLKEMExtractor(dk).extractSecret(cipherValue);
         HKDFBytesGenerator hkdf = new HKDFBytesGenerator(digest(prf));
@@ -113,6 +139,77 @@ public final class IyaXmlProvider implements XmlProvider {
         byte[] derived = new byte[keyLength];
         hkdf.generateBytes(derived, 0, keyLength);
         return derived;
+    }
+
+    /**
+     * ECDH-ES with ConcatKDF (XML Encryption 1.1 sections 5.6.2 and 5.4.1) and AES key unwrap
+     * (RFC 3394). {@code XmlEncryption} has already checked the shape: the KDF, its digest,
+     * the bit strings and the originator key's curve.
+     */
+    private static byte[] ecdhEs(Element encryptedKey, RecipientKey recipient, String wrapAlg) throws Exception {
+        if (!(recipient.parameter() instanceof ECPrivateKeyParameters key)) throw new IllegalStateException("not an EC key");
+        Element agreement = descendant(child(encryptedKey, DS, "KeyInfo"), XENC, "AgreementMethod");
+        Element params = child(child(agreement, XENC11, "KeyDerivationMethod"), XENC11, "ConcatKDFParams");
+        String digestName = DIGESTS.get(child(params, DS, "DigestMethod").getAttribute("Algorithm"));
+        byte[] otherInfo = concat(bitString(params, "AlgorithmID"), bitString(params, "PartyUInfo"), bitString(params, "PartyVInfo"),
+            bitString(params, "SuppPubInfo"), bitString(params, "SuppPrivInfo"));
+        Element value = descendant(child(agreement, XENC, "OriginatorKeyInfo"), DSIG11, "ECKeyValue");
+        ECNamedDomainParameters domain = (ECNamedDomainParameters) key.getParameters();
+        byte[] point = base64(text(child(value, DSIG11, "PublicKey")));
+        ECPublicKeyParameters originator = new ECPublicKeyParameters(domain.getCurve().decodePoint(point), domain);
+        ECDHBasicAgreement ecdh = new ECDHBasicAgreement();
+        ecdh.init(key);
+        BigInteger shared = ecdh.calculateAgreement(originator);
+        byte[] z = fixed(shared, (domain.getCurve().getFieldSize() + 7) / 8);
+        int length = WRAPS.get(wrapAlg);
+        Digest hash = digest(digestName);
+        byte[] kek = new byte[length];
+        byte[] block = new byte[hash.getDigestSize()];
+        for (int counter = 1, offset = 0; offset < length; counter++, offset += block.length) {
+            hash.update(new byte[] {(byte) (counter >>> 24), (byte) (counter >>> 16), (byte) (counter >>> 8), (byte) counter}, 0, 4);
+            hash.update(z, 0, z.length);
+            hash.update(otherInfo, 0, otherInfo.length);
+            hash.doFinal(block, 0);
+            System.arraycopy(block, 0, kek, offset, Math.min(block.length, length - offset));
+        }
+        byte[] cipherValue = base64(text(child(child(encryptedKey, XENC, "CipherData"), XENC, "CipherValue")));
+        RFC3394WrapEngine wrap = new RFC3394WrapEngine(AESEngine.newInstance());
+        wrap.init(false, new KeyParameter(kek));
+        return wrap.unwrap(cipherValue, 0, cipherValue.length);
+    }
+
+    /** A ConcatKDFParams attribute: hex, whose first octet counts the padding bits (checked to be 0). */
+    private static byte[] bitString(Element params, String name) {
+        String hex = params.getAttribute(name);
+        if (hex.length() < 2) return new byte[0];
+        return java.util.HexFormat.of().parseHex(hex.substring(2));
+    }
+
+    private static byte[] fixed(BigInteger value, int size) {
+        byte[] raw = value.toByteArray();
+        if (raw.length == size) return raw;
+        byte[] out = new byte[size];
+        if (raw.length > size) System.arraycopy(raw, raw.length - size, out, 0, size);
+        else System.arraycopy(raw, 0, out, size - raw.length, raw.length);
+        return out;
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        int length = 0;
+        for (byte[] part : parts) length += part.length;
+        byte[] out = new byte[length];
+        int offset = 0;
+        for (byte[] part : parts) {
+            System.arraycopy(part, 0, out, offset, part.length);
+            offset += part.length;
+        }
+        return out;
+    }
+
+    private static Element descendant(Element parent, String ns, String local) {
+        if (parent == null) return null;
+        var nodes = parent.getElementsByTagNameNS(ns, local);
+        return nodes.getLength() == 0 ? null : (Element) nodes.item(0);
     }
 
     @Override

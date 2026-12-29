@@ -45,6 +45,7 @@ public final class AlgorithmTable {
     private static final String NIMBUS_EDDSA = "nimbus-jose-jwt without Google Tink (none announced; 10.x verifies Ed25519 only through Tink)";
     private static final String NIMBUS_NONE = "none announced (draft-ietf-jose-pq-composite-sigs)";
     private static final String XMLSEC_ML_DSA = "xmlsec 4.1.0 (ML-DSA is on Santuario main, unreleased)";
+    private static final String XMLSEC_ECDH = "an xmlsec release whose ConcatKDF accepts an empty bit string (\"00\"); 4.0.4 refuses it";
     private static final String XMLSEC_NONE = "none announced (draft-eastlake-rfc9231bis-xmlsec-uris)";
 
     private static final String MORE = "http://www.w3.org/2001/04/xmldsig-more#";
@@ -87,11 +88,13 @@ public final class AlgorithmTable {
         for (String uri : List.of(MORE_2026 + "ml-kem-512", MORE_2026 + "ml-kem-768", MORE_2026 + "ml-kem-1024")) {
             rows.add(new Row(uri, Kind.XML_KEY_TRANSPORT, Provider.IYA, XMLSEC_NONE));
         }
-        rows.add(new Row(XENC11 + "ECDH-ES", Kind.XML_KEY_AGREEMENT, Provider.STANDARD, null));
+        // Santuario 4.0.4 has ECDH-ES, but refuses the empty ConcatKDF bit string iya-sts sends
+        // (PartyUInfo="00": "Key derivation parameter 00 is too short"), so the vectors fail on it.
+        rows.add(new Row(XENC11 + "ECDH-ES", Kind.XML_KEY_AGREEMENT, Provider.IYA, XMLSEC_ECDH));
         for (String uri : List.of(XENC + "kw-aes128", XENC + "kw-aes192", XENC + "kw-aes256")) {
-            rows.add(new Row(uri, Kind.XML_KEY_WRAP, Provider.STANDARD, null));
+            rows.add(new Row(uri, Kind.XML_KEY_WRAP, Provider.IYA, XMLSEC_ECDH + " (used only after ECDH-ES here)"));
         }
-        rows.add(new Row(XENC11 + "ConcatKDF", Kind.XML_KEY_DERIVATION, Provider.STANDARD, null));
+        rows.add(new Row(XENC11 + "ConcatKDF", Kind.XML_KEY_DERIVATION, Provider.IYA, XMLSEC_ECDH));
         rows.add(new Row("http://www.w3.org/2021/04/xmldsig-more#hkdf", Kind.XML_KEY_DERIVATION, Provider.IYA,
                 XMLSEC_NONE + " (only with ML-KEM here)"));
 

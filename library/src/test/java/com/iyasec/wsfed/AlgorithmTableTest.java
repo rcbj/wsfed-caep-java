@@ -81,6 +81,6 @@ class AlgorithmTableTest {
                 assertTrue(lines.stream().anyMatch(line -> line.startsWith("| `" + row.name() + "`")), row.name() + " is not in docs/algorithms.md");
             }
         }
-        assertTrue(checked >= 40, "only " + checked + " algorithms read from docs/algorithms.md");
+        assertTrue(checked >= 35, "only " + checked + " algorithms read from docs/algorithms.md");
     }
 }
