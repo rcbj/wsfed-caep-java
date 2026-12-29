@@ -18,9 +18,10 @@ import java.util.Map;
  */
 public interface JoseProvider {
     /**
-     * @param jwk a public JWK that already fits the algorithm ({@code JwsAlgorithms.keyFits})
+     * @param jwk a public JWK
      * @param alg the JWS algorithm
-     * @return the key, or null when the JWK cannot verify that algorithm (the reason is logged)
+     * @return the key, or null when the JWK does not fit the algorithm ({@code JwsAlgorithms.keyFits})
+     *     or cannot verify it (the reason is logged)
      */
     Key importKey(Map<String, ?> jwk, String alg);
 

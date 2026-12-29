@@ -111,6 +111,71 @@ class CryptoProvidersTest {
         assertEquals(XmlEncryption.FAILED, assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(referenced), key, false)).getMessage());
     }
 
+    private static final String DECOY = "<x:Decoy xmlns:x=\"urn:example:decoy\" xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\">";
+
+    /** The EncryptionMethod decrypted with is the EncryptedData's own, the one the policy checked. */
+    @Test
+    void anotherEncryptionMethodInsideTheEncryptedDataIsNotUsed() throws Exception {
+        Map<String, Object> vector = xmlenc("enc-rsa__aes256-gcm__rsa-oaep");
+        String xml = String.valueOf(vector.get("encrypted_xml"));
+        int start = xml.indexOf(">", xml.indexOf("<xenc:EncryptedData")) + 1;
+        String decoyed = xml.substring(0, start) + DECOY
+                + "<xenc:EncryptionMethod Algorithm=\"" + XmlEncryption.AES256_CBC + "\"/></x:Decoy>" + xml.substring(start);
+        XmlEncryption.DecryptionKey key = XmlEncryption.DecryptionKey.fromPem(String.valueOf(vector.get("recipient_private_key_pem")));
+        assertEquals(vector.get("plaintext_xml"), XmlEncryption.decryptElement(element(xml), key, false));
+        assertEquals(XmlEncryption.FAILED, assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(decoyed), key, false)).getMessage());
+        assertEquals(XmlEncryption.FAILED, assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(decoyed), key, true)).getMessage());
+    }
+
+    /** The CipherData decrypted is the EncryptedData's own CipherValue, never another CipherData below it. */
+    @Test
+    void anotherCipherDataInsideTheEncryptedDataIsNotUsed() throws Exception {
+        Map<String, Object> vector = xmlenc("enc-rsa__aes256-gcm__rsa-oaep");
+        String xml = String.valueOf(vector.get("encrypted_xml"));
+        int end = xml.lastIndexOf("</xenc:EncryptedData>");
+        String decoyed = xml.substring(0, end) + DECOY
+                + "<xenc:CipherData><xenc:CipherReference URI=\"http://127.0.0.1:9/never\"/></xenc:CipherData></x:Decoy>" + xml.substring(end);
+        XmlEncryption.DecryptionKey key = XmlEncryption.DecryptionKey.fromPem(String.valueOf(vector.get("recipient_private_key_pem")));
+        assertEquals(XmlEncryption.FAILED, assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(decoyed), key, false)).getMessage());
+        String other = xml.substring(0, end) + DECOY + "<xenc:CipherData><xenc:CipherValue>AAAA</xenc:CipherValue></xenc:CipherData></x:Decoy>" + xml.substring(end);
+        assertEquals(XmlEncryption.FAILED, assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(other), key, false)).getMessage());
+    }
+
+    /** Santuario's SignatureMethod table names this library's own class for each post-quantum URI. */
+    @Test
+    void thePostQuantumSignatureMethodsAreThisLibrarysOwn() throws Exception {
+        Class.forName("com.iyasec.wsfed.crypto.XmlProviders");
+        javax.xml.parsers.DocumentBuilderFactory factory = javax.xml.parsers.DocumentBuilderFactory.newInstance();
+        factory.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true);
+        org.w3c.dom.Document doc = factory.newDocumentBuilder().newDocument();
+        for (String uri : List.of(XmlSignature.ML_DSA_44, XmlSignature.ML_DSA_65, XmlSignature.ML_DSA_87, XmlSignature.SLH_DSA_SHA2_128S)) {
+            String name = new org.apache.xml.security.algorithms.SignatureAlgorithm(doc, uri).getJCEProviderName();
+            assertTrue(name.startsWith("com.iyasec.wsfed.crypto.IyaXmlProvider$"), uri + " -> " + name);
+        }
+    }
+
+    /** A JWK that does not fit the algorithm is not imported by either provider. */
+    @Test
+    void aKeyThatDoesNotFitTheAlgorithmVerifiesNothing() {
+        Map<String, Object> es256 = SignatureVectorsTest.load("jws/ES256.json");
+        Map<String, Object> mlDsa = SignatureVectorsTest.load("jws/ML-DSA-44.json");
+        Map<String, Object> ecKey = SignatureVectorsTest.keys(es256).get(0);
+        Map<String, Object> akpKey = SignatureVectorsTest.keys(mlDsa).get(0);
+        String[] es = String.valueOf(es256.get("token")).split("\\.");
+        byte[] input = (es[0] + "." + es[1]).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        byte[] sig = java.util.Base64.getUrlDecoder().decode(es[2]);
+        assertTrue(com.iyasec.wsfed.crypto.JoseVerifiers.verify(ecKey, "ES256", input, sig));
+        assertTrue(!com.iyasec.wsfed.crypto.JoseVerifiers.verify(ecKey, "ES384", input, sig));
+        assertTrue(!com.iyasec.wsfed.crypto.JoseVerifiers.verify(akpKey, "ES256", input, sig));
+        String[] ml = String.valueOf(mlDsa.get("token")).split("\\.");
+        byte[] mlInput = (ml[0] + "." + ml[1]).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        byte[] mlSig = java.util.Base64.getUrlDecoder().decode(ml[2]);
+        assertTrue(com.iyasec.wsfed.crypto.JoseVerifiers.verify(akpKey, "ML-DSA-44", mlInput, mlSig));
+        Map<String, Object> relabelled = new java.util.LinkedHashMap<>(akpKey);
+        relabelled.put("alg", "ML-DSA-65");
+        assertTrue(!com.iyasec.wsfed.crypto.JoseVerifiers.verify(relabelled, "ML-DSA-44", mlInput, mlSig));
+    }
+
     @Test
     void aSecondElementWithTheSignedIdIsRefused() {
         Map<String, Object> vector = SignatureVectorsTest.load("xml/rsa-sha256.json");

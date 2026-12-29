@@ -90,7 +90,16 @@ public final class XmlSignature {
         }
     }
 
-    /** @return the canonical XML that was signed, or null when the element is unsigned */
+    /**
+     * Verifies the element's enveloped signature against the configured certificates.
+     *
+     * <p>The caller's DOM is modified during the check: the element's {@code ID} attribute
+     * is marked as the DOM's ID (it stays marked), and a DER ECDSA SignatureValue is rewritten
+     * to {@code r || s} for the duration of one certificate's check and then put back. So one
+     * document must not be verified from two threads at once.
+     *
+     * @return the canonical XML that was signed, or null when the element is unsigned
+     */
     public static String verify(Element element, List<X509Certificate> certs, String what) {
         Element signature = Xmls.child(element, Xmls.DS, "Signature");
         if (signature == null) return null;

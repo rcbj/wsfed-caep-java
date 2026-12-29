@@ -79,25 +79,47 @@ public final class IyaXmlProvider implements XmlProvider {
 
     private IyaXmlProvider() {}
 
+    private static final Map<String, Class<? extends PostQuantumSignature>> METHODS = Map.of(
+            MORE_2026 + "ml-dsa-44", MlDsa44.class,
+            MORE_2026 + "ml-dsa-65", MlDsa65.class,
+            MORE_2026 + "ml-dsa-87", MlDsa87.class,
+            MORE_2026 + "slh-dsa-sha2-128s", SlhDsaSha2128s.class);
+
     /**
      * Registers the post-quantum SignatureMethods with Santuario. Idempotent and
-     * synchronized: Santuario's registry is process-global, so it is written once, here,
-     * and never per call.
+     * synchronized, and written once, here, never per call.
+     *
+     * <p><b>The registration is process-wide:</b> Santuario's {@code SignatureAlgorithm}
+     * table is static, so these URIs are registered for every user of Santuario in the JVM.
+     * A URI already registered is accepted only when the implementation registered is this
+     * library's own class for it (by name, so a second copy of this library in another class
+     * loader is accepted); anything else fails closed, and no XML signature is verified.
      */
     static synchronized void register() {
         if (registered) return;
-        try {
-            SignatureAlgorithm.register(MORE_2026 + "ml-dsa-44", MlDsa44.class);
-            SignatureAlgorithm.register(MORE_2026 + "ml-dsa-65", MlDsa65.class);
-            SignatureAlgorithm.register(MORE_2026 + "ml-dsa-87", MlDsa87.class);
-            SignatureAlgorithm.register(MORE_2026 + "slh-dsa-sha2-128s", SlhDsaSha2128s.class);
-        } catch (org.apache.xml.security.exceptions.AlgorithmAlreadyRegisteredException err) {
-            // Santuario's registry outlives this class when the library is loaded a second
-            // time in one JVM (another class loader): the methods are already there.
-            Caught.warn(err);
-        } catch (Exception err) {
-            Caught.error(err);
-            throw new IllegalStateException("the post-quantum XML signature methods cannot be registered", err);
+        for (Map.Entry<String, Class<? extends PostQuantumSignature>> method : METHODS.entrySet()) {
+            try {
+                SignatureAlgorithm.register(method.getKey(), method.getValue());
+            } catch (org.apache.xml.security.exceptions.AlgorithmAlreadyRegisteredException err) {
+                Caught.warn(err);
+            } catch (Exception err) {
+                Caught.error(err);
+                throw new IllegalStateException("the post-quantum XML signature methods cannot be registered", err);
+            }
+            String registeredBy;
+            try {
+                javax.xml.parsers.DocumentBuilderFactory factory = javax.xml.parsers.DocumentBuilderFactory.newInstance();
+                factory.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true);
+                org.w3c.dom.Document doc = factory.newDocumentBuilder().newDocument();
+                registeredBy = new SignatureAlgorithm(doc, method.getKey()).getJCEProviderName();
+            } catch (Exception err) {
+                Caught.error(err);
+                throw new IllegalStateException("the post-quantum XML signature method " + method.getKey() + " cannot be checked", err);
+            }
+            if (!method.getValue().getName().equals(registeredBy)) {
+                throw new IllegalStateException(method.getKey() + " is registered in Santuario to " + registeredBy
+                        + ", not to this library's " + method.getValue().getName());
+            }
         }
         registered = true;
     }
@@ -294,9 +316,11 @@ public final class IyaXmlProvider implements XmlProvider {
             return name;
         }
 
+        // The class name: register() reads it back to tell this library's implementation
+        // from anything else registered under the same URI.
         @Override
         protected String engineGetJCEProviderName() {
-            return "iya (Bouncy Castle lightweight API)";
+            return getClass().getName();
         }
 
         @Override

@@ -110,6 +110,7 @@ public final class IyaJoseProvider implements JoseProvider {
 
     @Override
     public Key importKey(Map<String, ?> jwk, String alg) {
+        if (!com.iyasec.wsfed.JwsAlgorithms.keyFits(jwk, alg)) return null;
         return new JwkKey(jwk);
     }
 

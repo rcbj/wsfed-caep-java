@@ -7,6 +7,8 @@ import com.iyasec.wsfed.Caught;
 import java.security.Key;
 import java.security.PublicKey;
 import javax.crypto.spec.SecretKeySpec;
+import org.apache.xml.security.encryption.CipherData;
+import org.apache.xml.security.encryption.EncryptedData;
 import org.apache.xml.security.encryption.EncryptedKey;
 import org.apache.xml.security.encryption.XMLCipher;
 import org.apache.xml.security.signature.Reference;
@@ -54,6 +56,7 @@ public final class SantuarioXmlProvider implements XmlProvider {
         if (loaded.getEncryptionMethod() == null || !method.equals(loaded.getEncryptionMethod().getAlgorithm())) {
             throw new IllegalStateException("the EncryptedKey's method changed");
         }
+        checkCipherData(loaded.getCipherData(), encryptedKey);
         Key out = cipher.decryptKey(loaded, contentAlgorithm);
         return out.getEncoded();
     }
@@ -64,7 +67,38 @@ public final class SantuarioXmlProvider implements XmlProvider {
         XMLCipher cipher = XMLCipher.getInstance(contentAlgorithm);
         cipher.setSecureValidation(true);
         cipher.init(XMLCipher.DECRYPT_MODE, new SecretKeySpec(contentKey, "AES"));
+        // What Santuario will read is what it loads, which need not be the direct children the
+        // caller checked: the method and the cipher data it loads must be those, exactly.
+        EncryptedData loaded = cipher.loadEncryptedData(encryptedData.getOwnerDocument(), encryptedData);
+        if (loaded.getEncryptionMethod() == null || !contentAlgorithm.equals(loaded.getEncryptionMethod().getAlgorithm())) {
+            throw new IllegalStateException("the EncryptedData's loaded method is not the one checked");
+        }
+        checkCipherData(loaded.getCipherData(), encryptedData);
         return cipher.decryptToByteArray(encryptedData);
+    }
+
+    /**
+     * The loaded CipherData must be a CipherValue (never a CipherReference, which would be
+     * dereferenced) and the same value as the element's own direct CipherData/CipherValue.
+     */
+    private static void checkCipherData(CipherData loaded, Element encrypted) {
+        if (loaded == null || loaded.getDataType() != CipherData.VALUE_TYPE || loaded.getCipherValue() == null) {
+            throw new IllegalStateException("the loaded CipherData is not a CipherValue");
+        }
+        Element own = child(child(encrypted, XENC, "CipherData"), XENC, "CipherValue");
+        String expected = own == null ? null : own.getTextContent().replaceAll("\\s+", "");
+        String got = loaded.getCipherValue().getValue() == null ? null : loaded.getCipherValue().getValue().replaceAll("\\s+", "");
+        if (expected == null || !expected.equals(got)) throw new IllegalStateException("the loaded CipherValue is not the element's own");
+    }
+
+    private static final String XENC = "http://www.w3.org/2001/04/xmlenc#";
+
+    private static Element child(Element parent, String ns, String local) {
+        if (parent == null) return null;
+        for (org.w3c.dom.Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
+            if (node instanceof Element element && ns.equals(element.getNamespaceURI()) && local.equals(element.getLocalName())) return element;
+        }
+        return null;
     }
 
     private static String algorithm(Element encrypted) {

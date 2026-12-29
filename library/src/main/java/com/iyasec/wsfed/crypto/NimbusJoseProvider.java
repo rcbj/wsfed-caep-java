@@ -41,6 +41,7 @@ public final class NimbusJoseProvider implements JoseProvider {
 
     @Override
     public Key importKey(Map<String, ?> jwk, String alg) {
+        if (!com.iyasec.wsfed.JwsAlgorithms.keyFits(jwk, alg)) return null;
         try {
             String kty = String.valueOf(jwk.get("kty"));
             // Nimbus's Base64URL ignores the unused bits of the last character; the key's
