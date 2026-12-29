@@ -304,28 +304,40 @@ public final class SignalsReceiver {
                 Thread.currentThread().interrupt();
                 throw new WsFedError("ssf", "the poll was interrupted", err);
             }
-            if (flight.error != null) throw flight.error;
+            if (flight.error instanceof RuntimeException failure) throw failure;
+            if (flight.error instanceof Error failure) throw failure;
+            if (flight.error != null || !flight.finished) throw new WsFedError("ssf", "the poll ended without a result");
             return flight.result;
         }
         try {
-            flight.result = pollNow();
+            boolean result = pollNow();
+            flight.result = result;
+            flight.finished = true;
             reportPepStream(pepStream);
-            return flight.result;
+            return result;
         } catch (RuntimeException err) {
-            Caught.error(err);
-            reportPepStream(EventStream.DOWN);
             flight.error = err;
+            reportPepStream(EventStream.DOWN);
+            Caught.error(err);
+            throw err;
+        } catch (VirtualMachineError err) {
+            // Waiters get this same error. The receiver stops first, then says so.
+            flight.error = err;
+            running = false;
+            reportPepStream(EventStream.DOWN);
+            Caught.error(err);
+            log.error("ssf: the poll stopped the receiver: " + err);
             throw err;
         } catch (Throwable err) {
-            // Anything else a poll throws still reaches every waiter as an error, and the
-            // stream is reported down; a VirtualMachineError is rethrown as it is.
-            Caught.error(err);
-            reportPepStream(EventStream.DOWN);
+            // Anything else a poll throws reaches every waiter as an error, and the stream
+            // is reported down.
             WsFedError wrapped = new WsFedError("ssf", "the poll failed: " + err, err);
             flight.error = wrapped;
-            if (err instanceof VirtualMachineError vm) throw vm;
+            reportPepStream(EventStream.DOWN);
+            Caught.error(err);
             throw wrapped;
         } finally {
+            if (flight.error == null && !flight.finished) flight.error = new WsFedError("ssf", "the poll ended without a result");
             synchronized (pollLock) {
                 if (inflight == flight) inflight = null;
             }
@@ -334,11 +346,11 @@ public final class SignalsReceiver {
     }
 
     /** The shortest wait after a failed poll, whatever {@code pollIntervalMs} is. */
-    public static final long MIN_BACKOFF_MS = 1000;
+    static final long MIN_BACKOFF_MS = 1000;
     private static final long MAX_BACKOFF_MS = 60_000;
 
     /** The wait after a failed poll: four intervals, at most a minute, and never under {@link #MIN_BACKOFF_MS} or one interval. */
-    public static long backoff(long interval) {
+    static long backoff(long interval) {
         return Math.max(MIN_BACKOFF_MS, Math.max(interval, Math.min(interval * 4L, MAX_BACKOFF_MS)));
     }
 
@@ -348,8 +360,7 @@ public final class SignalsReceiver {
             try {
                 if (pollOnce()) delay = 0;
             } catch (VirtualMachineError err) {
-                // The one kind the loop does not survive: stop, say so, and let it through.
-                Caught.error(err);
+                // The one kind the loop does not survive: stop, report down, then let it through.
                 running = false;
                 reportPepStream(EventStream.DOWN);
                 log.error("ssf: the poll loop stopped: " + err);
@@ -364,12 +375,23 @@ public final class SignalsReceiver {
                 Thread.sleep(Math.max(0L, delay));
             } catch (InterruptedException err) {
                 Caught.warn(err);
-                return;
+                Thread.currentThread().interrupt();
+                break;
             } catch (RuntimeException err) {
                 // Nothing here should throw; if it does, the loop still goes on.
                 Caught.warn(err);
             }
         }
+        if (Thread.currentThread().isInterrupted()) {
+            // Interrupted: the loop has ended, so the receiver is not running and says so.
+            running = false;
+            reportPepStream(EventStream.DOWN);
+        }
+    }
+
+    /** Whether the receiver is started and its poll loop has not stopped. */
+    public boolean isRunning() {
+        return running;
     }
 
     private boolean pollNow() {
@@ -387,16 +409,16 @@ public final class SignalsReceiver {
         body.put("returnImmediately", Boolean.TRUE);
         if (!pendingAck.isEmpty()) body.put("ack", pendingAck);
         if (!pendingErrs.isEmpty()) body.put("setErrs", pendingErrs);
-        Answer response = call("POST", url, body);
+        Answer response;
+        try {
+            response = call("POST", url, body);
+        } catch (Throwable err) {
+            // Nothing reached the transmitter: the acknowledgements go with the next poll.
+            restore(pendingAck, pendingErrs);
+            throw err;
+        }
         if (response.status != 200) {
-            synchronized (ack) {
-                pendingAck.addAll(ack);
-                ack.clear();
-                ack.addAll(pendingAck);
-                pendingErrs.putAll(errs);
-                errs.clear();
-                errs.putAll(pendingErrs);
-            }
+            restore(pendingAck, pendingErrs);
             throw new WsFedError("ssf", "the poll answered " + response.status + ": " + clip(Json.stringify(response.json)));
         }
         Map<String, Object> payload = response.json instanceof Map<?, ?> ? Json.object(response.json) : Map.of();
@@ -419,6 +441,17 @@ public final class SignalsReceiver {
             }
         }
         return Boolean.TRUE.equals(payload.get("moreAvailable"));
+    }
+
+    private void restore(List<String> pendingAck, Map<String, Object> pendingErrs) {
+        synchronized (ack) {
+            pendingAck.addAll(ack);
+            ack.clear();
+            ack.addAll(pendingAck);
+            pendingErrs.putAll(errs);
+            errs.clear();
+            errs.putAll(pendingErrs);
+        }
     }
 
     private void handle(String jti, String token) {
@@ -468,7 +501,9 @@ public final class SignalsReceiver {
             if (ends) {
                 try {
                     onEnd.end(sessions, event);
-                } catch (Exception err) {
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
                     Caught.error(err);
                     log.error("ssf: onEndSessions threw for " + eventType + " (SET " + jti + " is still acknowledged): " + err.getMessage());
                     event.ended = false;
@@ -483,7 +518,9 @@ public final class SignalsReceiver {
             for (Consumer<SignalEvent> handler : both) {
                 try {
                     handler.accept(event);
-                } catch (Exception err) {
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
                     Caught.error(err);
                     log.error("ssf: a handler for " + eventType + " threw (SET " + jti + " is still acknowledged): " + err.getMessage());
                 }
@@ -741,7 +778,8 @@ public final class SignalsReceiver {
     private static final class Flight {
         private final CountDownLatch done = new CountDownLatch(1);
         private boolean result;
-        private RuntimeException error;
+        private boolean finished;
+        private Throwable error;
     }
 
     private static final class PrintLog implements Log {

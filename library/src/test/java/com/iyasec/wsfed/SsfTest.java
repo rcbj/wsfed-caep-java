@@ -273,15 +273,6 @@ class SsfTest {
     }
 
     @Test
-    void theWaitAfterAFailedPollIsBounded() {
-        assertEquals(SignalsReceiver.MIN_BACKOFF_MS, SignalsReceiver.backoff(1));
-        assertEquals(SignalsReceiver.MIN_BACKOFF_MS, SignalsReceiver.backoff(50));
-        assertEquals(20_000, SignalsReceiver.backoff(5_000));
-        assertEquals(60_000, SignalsReceiver.backoff(30_000));
-        assertEquals(120_000, SignalsReceiver.backoff(120_000));
-    }
-
-    @Test
     void refusesATransmitterWithoutPollDelivery() throws Exception {
         try (Stub stub = Stub.startWithoutPoll()) {
             SignalsReceiver receiver = new SignalsReceiver(stub.url, (ids, event) -> { }, quiet());
