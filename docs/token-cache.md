@@ -76,7 +76,9 @@ With an application store and **no** provider, entries stay plaintext as before,
 | What is found | Session index | Replay cache |
 |---|---|---|
 | The envelope opens | used | used |
-| Its `kid` is one the provider does not hold (a rolling rotation, where another process already has the new key) | kept, never deleted. `contains` answers true. A list that cannot be read is left unchanged, and a sign-in that would have to join it (`SessionIndex.add`, `SignalsReceiver.track`) is refused with a `WsFedError` of code `cache`. Its entry and any lists already written are rolled back, so the sign-in can simply be retried, on this process once it has the key or on another. A session named by a readable list is reported to the receiver, so a revocation still ends it. | counts as already recorded, so the assertion is refused |
+| Its `kid` is one the provider does not hold (a rolling rotation, where another process already has the new key) | kept, never deleted. `contains` answers true. A list that cannot be read is left unchanged, and a sign-in that would have to join it (`SessionIndex.add`, `SignalsReceiver.track`) is refused with a `WsFedError` of code `cache`. Its entry and any lists already written are rolled back, so the sign-in can simply be retried, on this process once it has the key or on another.
+
+A sign-in writes the session's entry first and then joins its lists. A revocation for the same person, processed in the short window between the two, may not find that sign-in. The next revocation for the person, or the session's lifetime, covers it. A session named by a readable list is reported to the receiver, so a revocation still ends it. | counts as already recorded, so the assertion is refused |
 | Bad: malformed, a plaintext entry from before, or a tag that fails under a key the provider holds (a changed byte, another slot or store) | counts as no entry and is deleted | counts as already recorded until the store forgets it (the assertion's expiry) |
 
 An exception from the provider's `byId` (a KMS that cannot answer) propagates. Nothing is deleted, and the request or event fails rather than proceeding without the entry.
