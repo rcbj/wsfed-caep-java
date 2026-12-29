@@ -4,7 +4,6 @@ package com.iyasec.wsfed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -74,6 +73,8 @@ class PollFailureTest {
                 "assertionKey", key.toString(),
                 "pdpUrl", "http://127.0.0.1:9",
                 "timeoutMs", 500,
+                // A permit cache makes the PEP want policy events, so the receiver reports the stream to it.
+                "permitCacheMs", 1000,
                 "pollIntervalMs", 60000,
                 "fallbackPollMs", 60000,
                 "heartbeatIntervalMs", 60000));
@@ -141,7 +142,7 @@ class PollFailureTest {
                 Thread poller = start(receiver);
                 AtomicReference<Throwable> uncaught = new AtomicReference<>();
                 poller.setUncaughtExceptionHandler((thread, err) -> uncaught.set(err));
-                assertNotEquals(EventStream.DOWN, party.pep().status().eventStream);
+                assertEquals(EventStream.REQUESTED, party.pep().status().eventStream);
                 inject.set(true);
                 assertTrue(entered.await(10, TimeUnit.SECONDS), "the loop's poll reached the headers");
                 AtomicReference<Throwable> waited = new AtomicReference<>();
@@ -181,6 +182,7 @@ class PollFailureTest {
             SignalsReceiver receiver = new SignalsReceiver(stub.url, (ids, event) -> { }, options);
             try {
                 sleeping(start(receiver));
+                assertEquals(EventStream.REQUESTED, party.pep().status().eventStream);
                 inject.set(true);
                 assertSame(VM, assertThrows(StackOverflowError.class, receiver::pollOnce));
                 stopped(receiver, party);
@@ -202,6 +204,7 @@ class PollFailureTest {
             });
             try {
                 sleeping(start(receiver));
+                assertEquals(EventStream.REQUESTED, party.pep().status().eventStream);
                 stub.set(Events.EVENT.get("session_revoked"), SsfTest.complex(stub.url, "urn:uuid:alice", "IDP-A1"), null, null, null);
                 assertSame(VM, assertThrows(StackOverflowError.class, receiver::pollOnce));
                 stopped(receiver, party);
@@ -274,7 +277,7 @@ class PollFailureTest {
             try {
                 Thread poller = start(receiver);
                 sleeping(poller);
-                assertNotEquals(EventStream.DOWN, party.pep().status().eventStream);
+                assertEquals(EventStream.REQUESTED, party.pep().status().eventStream);
                 poller.interrupt();
                 poller.join(10_000);
                 assertFalse(poller.isAlive());
@@ -289,14 +292,41 @@ class PollFailureTest {
 
     @Test
     void anInterruptedRequestKeepsTheInterrupt() throws Exception {
-        try (SsfTest.Stub stub = SsfTest.Stub.start()) {
-            Thread.currentThread().interrupt();
+        com.sun.net.httpserver.HttpServer slow = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        CountDownLatch answered = new CountDownLatch(1);
+        slow.createContext("/", exchange -> {
             try {
-                assertThrows(WsFedError.class, () -> HttpClient.send(stub.url + "/jwks", "GET", Map.of(), null, null, "ssf"));
-                assertTrue(Thread.currentThread().isInterrupted(), "the interrupt is still set");
-            } finally {
-                Thread.interrupted();
+                answered.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException err) {
+                Thread.currentThread().interrupt();
             }
+            exchange.sendResponseHeaders(204, -1);
+            exchange.close();
+        });
+        slow.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+        slow.start();
+        try {
+            String url = "http://127.0.0.1:" + slow.getAddress().getPort() + "/";
+            AtomicReference<Throwable> thrown = new AtomicReference<>();
+            AtomicBoolean stillInterrupted = new AtomicBoolean();
+            Thread caller = new Thread(() -> {
+                try {
+                    HttpClient.send(url, "GET", Map.of(), null, null, "ssf");
+                } catch (Throwable err) {
+                    thrown.set(err);
+                }
+                stillInterrupted.set(Thread.currentThread().isInterrupted());
+            }, "ssf-test-request");
+            caller.start();
+            long until = System.currentTimeMillis() + 10_000;
+            while (caller.getState() != Thread.State.WAITING && System.currentTimeMillis() < until) Thread.sleep(5);
+            caller.interrupt();
+            caller.join(10_000);
+            assertTrue(thrown.get() instanceof WsFedError, "the request failed: " + thrown.get());
+            assertTrue(stillInterrupted.get(), "the interrupt is still set");
+        } finally {
+            answered.countDown();
+            slow.stop(0);
         }
     }
 }
