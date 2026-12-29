@@ -294,7 +294,9 @@ class PollFailureTest {
     void anInterruptedRequestKeepsTheInterrupt() throws Exception {
         com.sun.net.httpserver.HttpServer slow = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         CountDownLatch answered = new CountDownLatch(1);
+        CountDownLatch requested = new CountDownLatch(1);
         slow.createContext("/", exchange -> {
+            requested.countDown();
             try {
                 answered.await(10, TimeUnit.SECONDS);
             } catch (InterruptedException err) {
@@ -318,8 +320,8 @@ class PollFailureTest {
                 stillInterrupted.set(Thread.currentThread().isInterrupted());
             }, "ssf-test-request");
             caller.start();
-            long until = System.currentTimeMillis() + 10_000;
-            while (caller.getState() != Thread.State.WAITING && System.currentTimeMillis() < until) Thread.sleep(5);
+            // The server holds the request, so the caller is waiting for the answer.
+            assertTrue(requested.await(10, TimeUnit.SECONDS), "the request arrived");
             caller.interrupt();
             caller.join(10_000);
             assertTrue(thrown.get() instanceof WsFedError, "the request failed: " + thrown.get());
