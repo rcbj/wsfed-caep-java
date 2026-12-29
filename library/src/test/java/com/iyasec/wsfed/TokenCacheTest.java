@@ -6,6 +6,7 @@ package com.iyasec.wsfed;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -392,6 +393,50 @@ class TokenCacheTest {
         // A session the lagging process wrote under the old kid is read by both.
         lagging.add(SessionIndex.trackedFrom("R-2", SsfTest.login("lee", null), null, null));
         assertEquals(List.of("R-2"), rotatedIndex.byPerson("urn:uuid:lee"));
+    }
+
+    /**
+     * A sign-in in a process that cannot read the person's list (sealed with
+     * a rotated key it does not hold yet) is refused, and nothing of it is
+     * left in the store.
+     */
+    @Test
+    void aSignInThatCannotBeListedIsRefusedAndNothingIsWritten() {
+        Visible backing = new Visible();
+        SessionIndex rotatedIndex = new SessionIndex(options(backing, rotated(true)));
+        SessionIndex lagging = new SessionIndex(options(backing, rotated(false)));
+        rotatedIndex.add(SessionIndex.trackedFrom("N-1", SsfTest.login("noor", "IDP-N1"), null, null));
+        Map<String, String> before = new LinkedHashMap<>(backing.map);
+        WsFedError err = assertThrows(WsFedError.class,
+                () -> lagging.add(SessionIndex.trackedFrom("N-2", SsfTest.login("noor", "IDP-N2"), null, null)));
+        assertEquals("cache", err.code);
+        assertTrue(err.getMessage().contains("retry"), err.getMessage());
+        assertFalse(err.getMessage().contains("noor") || err.getMessage().contains("N-2"), err.getMessage());
+        assertEquals(before, backing.map, "nothing half-written");
+        assertFalse(rotatedIndex.contains("N-2"));
+        assertEquals(List.of("N-1"), rotatedIndex.byPerson("urn:uuid:noor"));
+        assertEquals(List.of(), rotatedIndex.byIdpSession("IDP-N2"));
+    }
+
+    /** A session the default store finds expired at a read leaves its lists too. */
+    @Test
+    void aSessionExpiredAtAReadLeavesItsLists() throws Exception {
+        SessionIndex index = new SessionIndex();
+        index.add(SessionIndex.trackedFrom("X-1", SsfTest.login("omar", "IDP-X1"), null, Instant.now().plusMillis(150)));
+        Field storeField = SessionIndex.class.getDeclaredField("store");
+        Field listsField = SessionIndex.class.getDeclaredField("lists");
+        Field keysField = SessionIndex.class.getDeclaredField("keys");
+        storeField.setAccessible(true);
+        listsField.setAccessible(true);
+        keysField.setAccessible(true);
+        MemoryCacheStore store = (MemoryCacheStore) storeField.get(index);
+        MemoryCacheStore lists = (MemoryCacheStore) listsField.get(index);
+        assertEquals(3, lists.size());
+        Thread.sleep(300);
+        // Straight to the store, not through the index, so only the store's listener can unlist it.
+        assertNull(store.get(CacheSeal.slot((CacheKeyProvider) keysField.get(index), SessionIndex.NAMESPACE, "X-1")));
+        assertEquals(0, store.size());
+        assertEquals(0, lists.size(), "the lists went with the expired session");
     }
 
     /** A key provider that cannot answer deletes nothing: the error propagates and the entries stay. */

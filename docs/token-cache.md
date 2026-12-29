@@ -39,7 +39,7 @@ Nothing below needs configuration, an external service or a dependency.
 | `tokenCache.absoluteLifetimeSec` (JSON) | `2592000` | The session index forgets an entry this long after the sign-in. `0` is off. |
 | `SessionIndex.Options.from(resolved)` | | The two lifetimes from the relying party's configuration. |
 | `SessionIndex.Options.idleTimeoutMs`, `.absoluteLifetimeMs` | 0 (off), 30 days | The same in milliseconds, set in code. |
-| `SessionIndex.Options.max`, `new SessionIndex(max)` | `100000` | The most sessions the default memory store holds; the oldest is forgotten past it, and taken out of its person, address and identity-provider-session lists at the same time. Those lists hold at most three per live session, so a list is never evicted while a session it names is kept. |
+| `SessionIndex.Options.max`, `new SessionIndex(max)` | `100000` | The most sessions the default memory store holds; the oldest is forgotten past it, and taken out of its person, address and identity-provider-session lists at the same time. The same happens to a session the store finds expired when it is read or swept. Those lists hold at most three per live session, so a list is never evicted while a session it names is kept. |
 | `SessionIndex.Options.store` | this process's memory | A `CacheStore` several processes share (opt-in). |
 | `SessionIndex.Options.keys` | a random key | A `CacheKeyProvider` for that shared store (opt-in). |
 | `new MemoryReplayCache(max)` | `10000` | The most live assertions; another is refused with a `replay` error. |
@@ -76,7 +76,7 @@ With an application store and **no** provider, entries stay plaintext as before,
 | What is found | Session index | Replay cache |
 |---|---|---|
 | The envelope opens | used | used |
-| Its `kid` is one the provider does not hold (a rolling rotation, where another process already has the new key) | kept, never deleted. `contains` answers true. A list that cannot be read is left unchanged. A session named by a readable list is reported to the receiver, so a revocation still ends it. | counts as already recorded, so the assertion is refused |
+| Its `kid` is one the provider does not hold (a rolling rotation, where another process already has the new key) | kept, never deleted. `contains` answers true. A list that cannot be read is left unchanged, and a sign-in that would have to join it (`SessionIndex.add`, `SignalsReceiver.track`) is refused with a `WsFedError` of code `cache`. Its entry and any lists already written are rolled back, so the sign-in can simply be retried, on this process once it has the key or on another. A session named by a readable list is reported to the receiver, so a revocation still ends it. | counts as already recorded, so the assertion is refused |
 | Bad: malformed, a plaintext entry from before, or a tag that fails under a key the provider holds (a changed byte, another slot or store) | counts as no entry and is deleted | counts as already recorded until the store forgets it (the assertion's expiry) |
 
 An exception from the provider's `byId` (a KMS that cannot answer) propagates. Nothing is deleted, and the request or event fails rather than proceeding without the entry.

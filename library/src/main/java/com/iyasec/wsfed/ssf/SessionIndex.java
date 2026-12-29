@@ -193,6 +193,17 @@ public final class SessionIndex {
         return out;
     }
 
+    /**
+     * Tracks a session: its entry, then its place in the person, address and
+     * identity-provider-session lists. All of it is written or none is: when
+     * a list cannot be read here (it is sealed with a key this process does
+     * not hold yet) the entry and the lists already written are rolled back
+     * and a {@code WsFedError} with code {@code cache} is thrown, so the
+     * sign-in is refused and may be retried, rather than tracked where no
+     * revocation could find it.
+     *
+     * @param session the session
+     */
     public void add(Session session) {
         if (session == null || session.localId == null) return;
         if (session.email != null) session.email = session.email.toLowerCase(Locale.ROOT);
@@ -207,10 +218,24 @@ public final class SessionIndex {
         rec.createdAt = now;
         rec.lastUsedAt = now;
         rec.slot = CacheSeal.slot(keys, NAMESPACE, rec.localId);
-        store.put(rec.slot, encode(NAMESPACE, rec.slot, record(rec)), hint(rec));
-        for (String by : BY.keySet()) {
-            String value = rec.value(by);
-            if (value != null) member(by, value, rec.localId, true);
+        String written = encode(NAMESPACE, rec.slot, record(rec));
+        store.put(rec.slot, written, hint(rec));
+        // The entry goes first: a list member whose entry is absent is pruned
+        // by the next lookup or list write, which would race a list-first add.
+        List<String> listed = new ArrayList<>();
+        try {
+            for (String by : BY.keySet()) {
+                String value = rec.value(by);
+                if (value == null) continue;
+                member(by, value, rec.localId, true);
+                listed.add(by);
+            }
+        } catch (RuntimeException err) {
+            Caught.error(err);
+            for (String by : listed) member(by, rec.value(by), rec.localId, false);
+            store.compareAndSet(rec.slot, written, null);
+            throw err instanceof WsFedError ? err
+                    : new WsFedError("cache", "the session could not be tracked; retry the sign-in", err);
         }
     }
 
@@ -338,6 +363,11 @@ public final class SessionIndex {
             if (ids == MISSING_LIST) {
                 // Sealed with a key this process does not hold: rewriting it
                 // would drop the members it cannot read, so it is left alone.
+                // An add cannot be completed, so the sign-in is refused.
+                if (add) {
+                    throw new WsFedError("cache", "a session index list is sealed with a key this process does not hold "
+                            + "yet; the session was not tracked; retry the sign-in");
+                }
                 LOG.log(System.Logger.Level.WARNING,
                         "a session index list is sealed with a key this process does not hold; it is left unchanged");
                 return;

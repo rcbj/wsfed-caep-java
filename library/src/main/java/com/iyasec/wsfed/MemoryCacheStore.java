@@ -56,8 +56,9 @@ public final class MemoryCacheStore implements CacheStore {
     /**
      * @param max the most entries it holds
      * @param whenFull what an insert into a full store does
-     * @param onEvict told the slot and value of every entry an insert sweeps
-     *     (expired) or evicts (oldest), after this store's monitor is released,
+     * @param onEvict told the slot and value of every entry a read finds
+     *     expired, an insert sweeps (expired) or evicts (oldest), after this
+     *     store's monitor is released,
      *     so it may call back into the store; null for none
      */
     public MemoryCacheStore(int max, WhenFull whenFull, BiConsumer<String, String> onEvict) {
@@ -68,15 +69,22 @@ public final class MemoryCacheStore implements CacheStore {
     }
 
     @Override
-    public synchronized String get(String slot) {
-        return getLocked(slot);
+    public String get(String slot) {
+        List<String[]> gone = new ArrayList<>();
+        String out;
+        synchronized (this) {
+            out = getLocked(slot, gone);
+        }
+        tell(gone);
+        return out;
     }
 
-    private String getLocked(String slot) {
+    private String getLocked(String slot, List<String[]> gone) {
         Entry entry = slot == null ? null : entries.get(slot);
         if (entry == null) return null;
         if (entry.expired(System.currentTimeMillis())) {
             entries.remove(slot);
+            if (onEvict != null) gone.add(new String[] {slot, entry.value});
             return null;
         }
         return entry.value;
@@ -108,17 +116,18 @@ public final class MemoryCacheStore implements CacheStore {
     public boolean compareAndSet(String slot, String expected, String next, long expiresAtMs) {
         if (slot == null) return false;
         List<String[]> gone = new ArrayList<>();
+        boolean set;
         synchronized (this) {
-            String now = getLocked(slot);
-            if (expected == null ? now != null : !expected.equals(now)) return false;
-            if (next == null) {
+            String now = getLocked(slot, gone);
+            set = expected == null ? now == null : expected.equals(now);
+            if (set && next == null) {
                 entries.remove(slot);
-            } else {
+            } else if (set) {
                 putLocked(slot, next, expiresAtMs, gone);
             }
         }
         tell(gone);
-        return true;
+        return set;
     }
 
     private void tell(List<String[]> gone) {
