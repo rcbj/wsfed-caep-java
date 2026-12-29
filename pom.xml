@@ -6,7 +6,7 @@
        is never published. Keep the three versions equal to VERSION. -->
   <groupId>com.iyasec</groupId>
   <artifactId>wsfed-caep-build</artifactId>
-  <version>0.1.2</version>
+  <version>0.2.0</version>
   <packaging>pom</packaging>
   <name>wsfed-caep build</name>
   <properties>

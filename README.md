@@ -45,7 +45,7 @@ The generated certificate is `CN=wsfed-caep-java demo RP` (or `--cn`), `OU=<real
 
 Ask iya-sts's authorization policy whether a signed-in person may act on a resource, through the embedded Remote PEP (the shared [`iya-pep`](https://github.com/rcbj/iya-pep-java) library; iya-sts [#1206](https://github.com/rcbj/iya-sts/issues/1206)). **[docs/remote-pep.md](docs/remote-pep.md) is the full guide**: setting up iya-sts, choosing `central` or `local`, every configuration member, obligations, policy-change events, operating it and troubleshooting.
 
-`com.iyasec:iya-pep:0.1.0` is an optional dependency of `library/pom.xml`: add it to an application that configures a `pep` section; without it the library works and a `pep` section is refused. The Docker `test` and `build` stages resolve it from Maven Central by version. Bytecode is 17. The runtime image is Temurin 25. The test image is `maven:3.9-eclipse-temurin-26`.
+`com.iyasec:iya-pep:0.1.0` is an optional dependency of `library/pom.xml`: add it to an application that configures a `pep` section; without it the library works and a `pep` section is refused. The Docker `test` and `build` stages resolve it from Maven Central by version. JWS is Nimbus JOSE+JWT (`com.nimbusds:nimbus-jose-jwt` 10.11.1) and XML Signature and XML Encryption are Apache Santuario (`org.apache.santuario:xmlsec` 4.0.4); the post-quantum algorithms neither release supports yet run on this library's own code through their extension points, on Bouncy Castle (`docs/algorithms.md` names the provider of each). Bytecode is 17. The runtime image is Temurin 25. The test image is `maven:3.9-eclipse-temurin-26`.
 
 ```json
 "pep": { "name": "pep-orders", "mode": "local", "assertionKey": "pep-key.pem" }

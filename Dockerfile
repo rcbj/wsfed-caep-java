@@ -17,6 +17,8 @@ COPY demo/pom.xml demo/pom.xml
 COPY demo/src demo/src
 COPY scripts ./scripts
 COPY demo/wsfed.json demo/wsfed.json
+# AlgorithmTableTest checks the provider docs/algorithms.md names for each algorithm.
+COPY docs/algorithms.md docs/algorithms.md
 RUN mvn -B test
 
 FROM maven:3.10.0-eclipse-temurin-27 AS build

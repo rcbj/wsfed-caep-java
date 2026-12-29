@@ -1,0 +1,149 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+package com.iyasec.wsfed;
+
+import com.iyasec.wsfed.ssf.Jws;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.w3c.dom.Element;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * The standard and this library's own providers side by side: the policy above them still
+ * refuses what it refused, and both run at once from many threads (Santuario's algorithm
+ * registry and Nimbus's verifier factory are shared by every call).
+ */
+class CryptoProvidersTest {
+    private static final int THREADS = 12;
+    private static final int ROUNDS = 8;
+
+    private static Map<String, Object> xmlenc(String name) throws Exception {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> vector = (Map<String, Object>) Json.parse(Files.readString(Path.of("src/test/resources/outbound-vectors/xmlenc/" + name + ".json")));
+        return vector;
+    }
+
+    private static Element element(String xml) {
+        return Xmls.parse(xml, "the test XML").getDocumentElement();
+    }
+
+    private static Runnable jws(String file) {
+        Map<String, Object> vector = SignatureVectorsTest.load("jws/" + file + ".json");
+        String token = String.valueOf(vector.get("token"));
+        List<Map<String, Object>> keys = SignatureVectorsTest.keys(vector);
+        Object jti = SignatureVectorsTest.map(vector.get("payload")).get("jti");
+        return () -> assertEquals(jti, Jws.verify(token, keys).payload.get("jti"), file);
+    }
+
+    private static Runnable xmlSignature(String file) {
+        Map<String, Object> vector = SignatureVectorsTest.load("xml/" + file + ".json");
+        String xml = XmlSignatureVectorsTest.xmlOf(vector);
+        List<X509Certificate> certs = List.of(XmlSignatureVectorsTest.certificate(String.valueOf(vector.get("certificate_pem"))));
+        return () -> assertTrue(XmlSignatureVectorsTest.verify(xml, certs).contains("Assertion"), file);
+    }
+
+    private static Runnable xmlDecryption(String file) throws Exception {
+        Map<String, Object> vector = xmlenc(file);
+        XmlEncryption.DecryptionKey key = XmlEncryption.DecryptionKey.fromPem(String.valueOf(vector.get("recipient_private_key_pem")));
+        String xml = String.valueOf(vector.get("encrypted_xml"));
+        String plain = String.valueOf(vector.get("plaintext_xml"));
+        return () -> assertEquals(plain, XmlEncryption.decryptElement(element(xml), key, false), file);
+    }
+
+    @Test
+    void standardAndOwnProvidersRunTogetherFromManyThreads() throws Exception {
+        List<Runnable> work = List.of(
+                jws("ES256"), jws("RS256"), jws("ES256K"), jws("PS384"),
+                jws("ML-DSA-44"), jws("EdDSA-ed448"), jws("ML-DSA-65-ES256-draft07"), jws("SLH-DSA-SHA2-128s"),
+                xmlSignature("rsa-sha256"), xmlSignature("ecdsa-sha256"), xmlSignature("ml-dsa-44"), xmlSignature("slh-dsa-sha2-128s"),
+                xmlDecryption("enc-rsa__aes256-gcm__rsa-oaep"), xmlDecryption("enc-ec-p256__aes256-gcm"),
+                xmlDecryption("ml-kem-768__aes256-gcm"));
+        CyclicBarrier start = new CyclicBarrier(THREADS);
+        ExecutorService pool = Executors.newFixedThreadPool(THREADS);
+        try {
+            List<Future<?>> done = new ArrayList<>();
+            for (int t = 0; t < THREADS; t++) {
+                int offset = t;
+                done.add(pool.submit(() -> {
+                    start.await(30, TimeUnit.SECONDS);
+                    for (int round = 0; round < ROUNDS; round++) {
+                        for (int i = 0; i < work.size(); i++) work.get((i + offset + round) % work.size()).run();
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> future : done) future.get(5, TimeUnit.MINUTES);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void rsaPkcs1v15KeyTransportIsRefusedByName() throws Exception {
+        Map<String, Object> vector = xmlenc("enc-rsa__aes256-gcm__rsa-oaep-mgf1p");
+        String xml = String.valueOf(vector.get("encrypted_xml")).replace(XmlEncryption.RSA_OAEP_MGF1P, "http://www.w3.org/2001/04/xmlenc#rsa-1_5");
+        XmlEncryption.DecryptionKey key = XmlEncryption.DecryptionKey.fromPem(String.valueOf(vector.get("recipient_private_key_pem")));
+        WsFedError refused = assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(xml), key, false));
+        assertTrue(refused.getMessage().contains("rsa-1_5") && refused.getMessage().contains("not supported"), refused.getMessage());
+    }
+
+    @Test
+    void aCipherReferenceIsNeverDereferenced() throws Exception {
+        Map<String, Object> vector = xmlenc("enc-rsa__aes256-gcm__rsa-oaep");
+        String xml = String.valueOf(vector.get("encrypted_xml"));
+        int last = xml.lastIndexOf("<xenc:CipherValue>");
+        int end = xml.indexOf("</xenc:CipherValue>", last) + "</xenc:CipherValue>".length();
+        String referenced = xml.substring(0, last) + "<xenc:CipherReference URI=\"http://127.0.0.1:9/never\"/>" + xml.substring(end);
+        XmlEncryption.DecryptionKey key = XmlEncryption.DecryptionKey.fromPem(String.valueOf(vector.get("recipient_private_key_pem")));
+        assertEquals(XmlEncryption.FAILED, assertThrows(WsFedError.class, () -> XmlEncryption.decryptElement(element(referenced), key, false)).getMessage());
+    }
+
+    @Test
+    void aSecondElementWithTheSignedIdIsRefused() {
+        Map<String, Object> vector = SignatureVectorsTest.load("xml/rsa-sha256.json");
+        String assertion = XmlSignatureVectorsTest.xmlOf(vector);
+        List<X509Certificate> certs = List.of(XmlSignatureVectorsTest.certificate(String.valueOf(vector.get("certificate_pem"))));
+        Element root = element("<w>" + assertion + assertion + "</w>");
+        Element second = (Element) root.getChildNodes().item(1);
+        WsFedError refused = assertThrows(WsFedError.class, () -> XmlSignature.verify(second, certs, "the assertion"));
+        assertEquals("signature", refused.code);
+        assertTrue(refused.getMessage().contains("not unique"), refused.getMessage());
+        Element alone = element("<w>" + assertion + "</w>");
+        assertTrue(XmlSignature.verify((Element) alone.getFirstChild(), certs, "the assertion").contains("Assertion"));
+    }
+
+    @Test
+    void aRsaJwkUnder2048BitsVerifiesNothing() throws Exception {
+        java.security.KeyPairGenerator generator = java.security.KeyPairGenerator.getInstance("RSA");
+        generator.initialize(1024);
+        java.security.KeyPair pair = generator.generateKeyPair();
+        java.security.interfaces.RSAPublicKey pub = (java.security.interfaces.RSAPublicKey) pair.getPublic();
+        java.util.Base64.Encoder b64 = java.util.Base64.getUrlEncoder().withoutPadding();
+        Map<String, Object> jwk = Map.of("kty", "RSA", "kid", "small",
+                "n", b64.encodeToString(unsigned(pub.getModulus())), "e", b64.encodeToString(unsigned(pub.getPublicExponent())));
+        String input = b64.encodeToString("{\"alg\":\"RS256\",\"kid\":\"small\"}".getBytes()) + "." + b64.encodeToString("{\"a\":1}".getBytes());
+        java.security.Signature signer = java.security.Signature.getInstance("SHA256withRSA");
+        signer.initSign(pair.getPrivate());
+        signer.update(input.getBytes());
+        String token = input + "." + b64.encodeToString(signer.sign());
+        assertThrows(WsFedError.class, () -> Jws.verify(token, List.of(jwk)));
+    }
+
+    private static byte[] unsigned(java.math.BigInteger value) {
+        byte[] raw = value.toByteArray();
+        return raw[0] == 0 ? java.util.Arrays.copyOfRange(raw, 1, raw.length) : raw;
+    }
+}

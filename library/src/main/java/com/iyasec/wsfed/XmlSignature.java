@@ -3,25 +3,31 @@
 
 package com.iyasec.wsfed;
 
+import com.iyasec.wsfed.crypto.XmlProvider;
+import com.iyasec.wsfed.crypto.XmlProviders;
+import com.nimbusds.jose.crypto.impl.ECDSA;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.Signature;
+import java.security.PublicKey;
 import java.security.interfaces.ECPublicKey;
+import java.security.interfaces.RSAPublicKey;
 import java.security.cert.X509Certificate;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.xml.security.c14n.Canonicalizer;
-import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
 
 /**
  * Enveloped XML Signature. The signed bytes are what is read afterwards. KeyInfo is not
- * trusted. Canonicalization is Santuario's; RSA and ECDSA are the JDK's; ML-DSA and SLH-DSA
- * are Bouncy Castle's lightweight API (JwsAlgorithms).
+ * trusted. This class is the policy: the allow-lists, exactly one Reference and it to the
+ * element being read, no second element with that ID, the key sizes. Apache Santuario
+ * verifies (secure validation on), through the provider {@code crypto.AlgorithmTable}
+ * names: RSA and ECDSA are Santuario's own; ML-DSA and SLH-DSA are this library's
+ * SignatureMethods registered into Santuario ({@code crypto.IyaXmlProvider}).
  */
 public final class XmlSignature {
     public static final String EXC_C14N = "http://www.w3.org/2001/10/xml-exc-c14n#";
@@ -53,11 +59,6 @@ public final class XmlSignature {
             ML_DSA_65, "ML-DSA-65",
             ML_DSA_87, "ML-DSA-87",
             SLH_DSA_SHA2_128S, "SLH-DSA-SHA2-128s");
-    private static final Map<String, String> PUBLIC_KEY_OIDS = Map.of(
-            "ML-DSA-44", "2.16.840.1.101.3.4.3.17",
-            "ML-DSA-65", "2.16.840.1.101.3.4.3.18",
-            "ML-DSA-87", "2.16.840.1.101.3.4.3.19",
-            "SLH-DSA-SHA2-128s", "2.16.840.1.101.3.4.3.20");
     private static final Map<String, String> DIGESTS = Map.of(
             "http://www.w3.org/2001/04/xmlenc#sha256", "SHA-256",
             "http://www.w3.org/2001/04/xmldsig-more#sha384", "SHA-384",
@@ -68,6 +69,8 @@ public final class XmlSignature {
     static {
         org.apache.xml.security.Init.init();
     }
+
+    private static final String SIGNATURE_FAILED = "'s signature does not verify against the identity provider's certificate: the signature does not verify";
 
     private XmlSignature() {}
 
@@ -121,111 +124,90 @@ public final class XmlSignature {
         Element transforms = Xmls.child(ref, Xmls.DS, "Transforms");
         List<Element> transformEls = transforms == null ? List.of() : Xmls.children(transforms, Xmls.DS, "Transform");
         // XMLDSig 4.4.3.2: with no canonicalization Transform the node-set is serialized
-        // with inclusive Canonical XML 1.0 (iya-sts's ECDSA signatures list none).
-        String refAlgorithm = C14N;
-        String prefixes = null;
-        boolean enveloped = false;
+        // with inclusive Canonical XML 1.0 (iya-sts's ECDSA signatures list none); Santuario
+        // does exactly that, and returns those octets as what it verified.
         for (Element transform : transformEls) {
             String alg = Xmls.attr(transform, "Algorithm");
             if (alg == null || !TRANSFORMS.contains(alg)) {
                 throw new WsFedError("signature", what + "'s signature uses the transform " + (alg == null || alg.isEmpty() ? "(none)" : alg) + ", which is refused");
             }
-            if (ENVELOPED.equals(alg)) enveloped = true;
-            else if (CANONICALIZATIONS.contains(alg)) {
-                refAlgorithm = alg;
-                prefixes = prefixesOf(transform);
-            }
         }
         if (certs == null || certs.isEmpty()) {
             throw new WsFedError("signature", "no signing certificate is known for the identity provider, so " + what + " cannot be verified");
         }
-        byte[] refC14n = referenceC14n(element, signature, enveloped, refAlgorithm, prefixes);
-        byte[] got;
-        try {
-            got = MessageDigest.getInstance(DIGESTS.get(digestAlg)).digest(refC14n);
-        } catch (Exception err) {
-            Caught.error(err);
-            throw new WsFedError("signature", what + "'s digest could not be computed", err);
+        if (sameId(element, elementId) != 1) {
+            throw new WsFedError("signature", what + "'s ID " + elementId + " is not unique in the document");
         }
-        if (!java.util.Arrays.equals(got, b64(Xmls.child(ref, Xmls.DS, "DigestValue")))) {
-            throw new WsFedError("signature", what + "'s signature does not verify against the identity provider's certificate: the signature does not verify");
-        }
-        byte[] info = canonicalize(signedInfo, c14nAlg, prefixesOf(Xmls.child(signedInfo, Xmls.DS, "CanonicalizationMethod")));
-        byte[] signatureBytes = b64(Xmls.child(signature, Xmls.DS, "SignatureValue"));
+        // Santuario resolves "#ID" by the DOM's ID attribute; it is this element's, and only its.
+        element.setIdAttributeNS(null, "ID", true);
+        XmlProvider provider = XmlProviders.signature(sigAlg);
+        Element value = Xmls.child(signature, Xmls.DS, "SignatureValue");
         for (X509Certificate cert : certs) {
-            if (verifyValue(cert, jca, info, signatureBytes)) return new String(refC14n, StandardCharsets.UTF_8);
+            PublicKey key = cert.getPublicKey();
+            if (!keyFits(key, jca)) continue;
+            String original = value == null ? null : value.getTextContent();
+            String raw = jca.endsWith("withECDSA") ? rawEcdsa(original, (ECPublicKey) key) : null;
+            try {
+                if (raw != null) value.setTextContent(raw);
+                byte[] signed = provider.verify(signature, element, key);
+                if (signed != null) return new String(signed, StandardCharsets.UTF_8);
+            } finally {
+                if (raw != null) value.setTextContent(original);
+            }
         }
-        throw new WsFedError("signature", what + "'s signature does not verify against the identity provider's certificate: the signature does not verify");
+        throw new WsFedError("signature", what + SIGNATURE_FAILED);
     }
 
     /**
-     * Verifies a SignatureValue over the canonical SignedInfo with the configured
-     * certificate's key. RSA needs at least 2048 bits. ECDSA is raw r||s (XML Signature
-     * 1.1), and DER is also read, on P-256 or stronger. ML-DSA and SLH-DSA are pure with
-     * an empty context, and the certificate's key must carry the method's OID.
+     * Whether the configured certificate's key may verify the method: RSA of at least 2048
+     * bits, ECDSA on P-256 or stronger. A post-quantum method checks its OID itself.
      */
-    static boolean verifyValue(X509Certificate cert, String method, byte[] data, byte[] sig) {
+    static boolean keyFits(PublicKey key, String method) {
+        if (method.endsWith("withRSA")) {
+            return key instanceof RSAPublicKey rsa && rsa.getModulus().bitLength() >= JwsAlgorithms.MIN_RSA_BITS;
+        }
+        if (method.endsWith("withECDSA")) {
+            return key instanceof ECPublicKey ec && ec.getParams().getCurve().getField().getFieldSize() >= 256;
+        }
+        return true;
+    }
+
+    /**
+     * XML Signature 1.1 ECDSA is raw r||s, which is what Santuario reads. A DER
+     * Ecdsa-Sig-Value is also accepted, as before: it is rewritten to r||s for the check.
+     * SignatureValue is outside SignedInfo, so this changes nothing that is signed.
+     *
+     * @return the raw form to verify with, or null when the value is already raw or not DER
+     */
+    private static String rawEcdsa(String text, ECPublicKey key) {
+        if (text == null) return null;
         try {
-            if (method.endsWith("withRSA")) {
-                return JwsAlgorithms.rsa(cert.getPublicKey(), "RS" + method.substring(3, 6), data, sig);
-            }
-            if (method.endsWith("withECDSA")) {
-                if (!(cert.getPublicKey() instanceof ECPublicKey ec)) return false;
-                int bits = ec.getParams().getCurve().getField().getFieldSize();
-                if (bits < 256) return false;
-                int size = (bits + 7) / 8;
-                Signature verifier = Signature.getInstance(sig.length == 2 * size ? method + "inP1363Format" : method);
-                verifier.initVerify(ec);
-                verifier.update(data);
-                return verifier.verify(sig);
-            }
-            String oid = PUBLIC_KEY_OIDS.get(method);
-            if (oid == null) return false;
-            SubjectPublicKeyInfo spki = org.bouncycastle.asn1.x509.Certificate.getInstance(cert.getEncoded()).getSubjectPublicKeyInfo();
-            if (!oid.equals(spki.getAlgorithm().getAlgorithm().getId()) || spki.getAlgorithm().getParameters() != null) return false;
-            byte[] key = spki.getPublicKeyData().getOctets();
-            if (method.startsWith("ML-DSA")) return JwsAlgorithms.verifyMlDsa(method, key, new byte[0], data, sig);
-            return JwsAlgorithms.verifySlhDsa(method, key, data, sig);
+            byte[] sig = Base64.getMimeDecoder().decode(text.replaceAll("\\s+", ""));
+            int size = (key.getParams().getCurve().getField().getFieldSize() + 7) / 8;
+            if (sig.length == 2 * size || sig.length < 8 || sig[0] != 0x30) return null;
+            return Base64.getEncoder().encodeToString(ECDSA.transcodeSignatureToConcat(sig, 2 * size));
         } catch (Exception err) {
             Caught.warn(err);
-            return false;
+            return null;
         }
     }
 
-    private static byte[] referenceC14n(Element element, Element signature, boolean enveloped, String algorithm, String prefixes) {
-        Node parent = signature.getParentNode();
-        Node next = signature.getNextSibling();
-        if (enveloped && parent != null) parent.removeChild(signature);
-        try {
-            return canonicalize(element, algorithm, prefixes);
-        } finally {
-            if (enveloped && parent != null && signature.getParentNode() == null) {
-                if (next != null) parent.insertBefore(signature, next);
-                else parent.appendChild(signature);
-            }
+    /** @return how many elements in the element's document carry an {@code ID} attribute with this value */
+    private static int sameId(Element element, String id) {
+        Element root = element;
+        while (root.getParentNode() instanceof Element parent) root = parent;
+        int count = id.equals(root.getAttributeNS(null, "ID")) && root.hasAttributeNS(null, "ID") ? 1 : 0;
+        NodeList all = root.getElementsByTagName("*");
+        for (int i = 0; i < all.getLength(); i++) {
+            Element el = (Element) all.item(i);
+            if (el.hasAttributeNS(null, "ID") && id.equals(el.getAttributeNS(null, "ID"))) count++;
         }
+        return count;
     }
 
     private static String algorithmOf(Element parent, String local) {
         Element element = Xmls.child(parent, Xmls.DS, local);
         String value = element == null ? null : Xmls.attr(element, "Algorithm");
         return value == null ? "" : value;
-    }
-
-    private static String prefixesOf(Element method) {
-        if (method == null) return null;
-        Node node = method.getFirstChild();
-        while (node != null) {
-            if (node instanceof Element el && "InclusiveNamespaces".equals(el.getLocalName())) {
-                return el.getAttribute("PrefixList");
-            }
-            node = node.getNextSibling();
-        }
-        return null;
-    }
-
-    private static byte[] b64(Element element) {
-        String raw = element == null || element.getTextContent() == null ? "" : element.getTextContent().replaceAll("\\s+", "");
-        return Base64.getMimeDecoder().decode(raw);
     }
 }
