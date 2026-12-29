@@ -313,7 +313,8 @@ class PollFailureTest {
             AtomicBoolean stillInterrupted = new AtomicBoolean();
             Thread caller = new Thread(() -> {
                 try {
-                    HttpClient.send(url, "GET", Map.of(), null, null, "ssf");
+                    // PATCH goes through the JDK HTTP client, which answers an interrupt.
+                    HttpClient.send(url, "PATCH", Map.of(), "{}", null, "ssf");
                 } catch (Throwable err) {
                     thrown.set(err);
                 }
