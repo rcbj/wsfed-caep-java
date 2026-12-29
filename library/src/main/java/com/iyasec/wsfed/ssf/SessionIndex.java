@@ -138,6 +138,11 @@ public final class SessionIndex {
     }
 
     /** The local session entries. */
+    /** Identity markers for an entry sealed with a key this process does not hold. */
+    private static final Map<String, Object> UNREADABLE = new LinkedHashMap<>();
+    private static final Rec MISSING = new Rec();
+    private static final List<String> MISSING_LIST = new ArrayList<>();
+
     private final CacheStore store;
     /** The person, address and identity-provider session lists; the same store unless it is the default. */
     private final CacheStore lists;
@@ -159,11 +164,15 @@ public final class SessionIndex {
             throw new WsFedError("config", "the session index's lifetimes are 0 (off) or more");
         }
         if (opts.store == null) {
-            // The bound counts sessions; the lists get room for three per session.
-            int max = Math.max(1, opts.max);
-            this.store = new MemoryCacheStore(max, MemoryCacheStore.WhenFull.EVICT_OLDEST);
-            this.lists = new MemoryCacheStore((int) Math.min(Integer.MAX_VALUE, max * 3L), MemoryCacheStore.WhenFull.EVICT_OLDEST);
             this.keys = opts.keys == null ? CacheKeyProvider.random() : opts.keys;
+            // The bound counts sessions. A session the store evicts or sweeps
+            // is taken out of its lists at once, so the lists hold at most
+            // three per live session and never have to evict one a live
+            // session is in; the slack covers lists a race left behind.
+            int max = Math.max(1, opts.max);
+            this.store = new MemoryCacheStore(max, MemoryCacheStore.WhenFull.EVICT_OLDEST, this::evicted);
+            this.lists = new MemoryCacheStore((int) Math.min(Integer.MAX_VALUE, max * 3L + 1024),
+                    MemoryCacheStore.WhenFull.EVICT_OLDEST);
         } else {
             this.store = opts.store;
             this.lists = opts.store;
@@ -241,6 +250,12 @@ public final class SessionIndex {
         return active(localId);
     }
 
+    /** The default store evicted or swept a session: take it out of its lists. */
+    private void evicted(String slot, String raw) {
+        Rec rec = decode(slot, raw);
+        if (rec != null && rec != MISSING && rec.localId != null) unlist(rec);
+    }
+
     private void unlist(Rec rec) {
         for (String by : BY.keySet()) {
             String value = rec.value(by);
@@ -262,6 +277,8 @@ public final class SessionIndex {
         if (localId == null) return false;
         Rec rec = live(localId);
         if (rec == null) return false;
+        // Sealed with a key this process does not hold: tracked, but not readable here, so not touched.
+        if (rec == MISSING) return true;
         long now = System.currentTimeMillis();
         if (now - rec.lastUsedAt >= TOUCH_EVERY_MS) {
             rec.lastUsedAt = now;
@@ -292,13 +309,16 @@ public final class SessionIndex {
         String raw = lists.get(slot);
         if (raw == null) return out;
         List<String> ids = members(namespace, slot, raw);
+        if (ids == MISSING_LIST) return out;
         if (ids == null) {
             lists.compareAndSet(slot, raw, null);
             return out;
         }
         for (String id : ids) {
             Rec rec = live(id);
-            if (rec != null && value.equals(rec.value(by))) out.add(id);
+            // A session sealed with a key this process lacks is reported: the
+            // list names it, and a revocation must not miss it.
+            if (rec == MISSING || (rec != null && value.equals(rec.value(by)))) out.add(id);
         }
         if (out.size() != ids.size()) {
             // Members whose session is gone or now names someone else. A lost
@@ -315,6 +335,13 @@ public final class SessionIndex {
         while (true) {
             String raw = lists.get(slot);
             List<String> ids = raw == null ? new ArrayList<>() : members(namespace, slot, raw);
+            if (ids == MISSING_LIST) {
+                // Sealed with a key this process does not hold: rewriting it
+                // would drop the members it cannot read, so it is left alone.
+                LOG.log(System.Logger.Level.WARNING,
+                        "a session index list is sealed with a key this process does not hold; it is left unchanged");
+                return;
+            }
             if (ids == null) ids = new ArrayList<>();
             int before = ids.size();
             boolean has = ids.contains(localId);
@@ -333,12 +360,17 @@ public final class SessionIndex {
         }
     }
 
-    /** The entry for a local session if it is live; an expired or unreadable one is deleted. */
+    /**
+     * The entry for a local session if it is live; an expired or bad one is
+     * deleted. One sealed with a key this process does not hold is
+     * {@link #MISSING} and kept.
+     */
     private Rec live(String localId) {
         String slot = CacheSeal.slot(keys, NAMESPACE, localId);
         String raw = store.get(slot);
         if (raw == null) return null;
         Rec rec = decode(slot, raw);
+        if (rec == MISSING) return MISSING;
         if (rec == null || !localId.equals(rec.localId) || expired(rec, System.currentTimeMillis())) {
             if (store.compareAndSet(slot, raw, null) && rec != null && localId.equals(rec.localId)) unlist(rec);
             return null;
@@ -399,12 +431,17 @@ public final class SessionIndex {
         }
     }
 
-    /** The JSON an entry holds, or null when it does not open or parse. */
+    /**
+     * The JSON an entry holds; {@link #UNREADABLE} when it is sealed with a
+     * key this process does not hold (kept); null when it is bad (deleted).
+     */
     private Map<String, Object> open(String namespace, String slot, String raw) {
         String text = raw;
         if (keys != null) {
-            byte[] plain = CacheSeal.open(keys, namespace, slot, raw);
-            if (plain == null) return null;
+            CacheSeal.Opened opened = CacheSeal.open(keys, namespace, slot, raw);
+            if (opened.status() == CacheSeal.Status.MISSING_KEY) return UNREADABLE;
+            if (opened.status() != CacheSeal.Status.OPENED) return null;
+            byte[] plain = opened.plaintext();
             text = new String(plain, StandardCharsets.UTF_8);
             Arrays.fill(plain, (byte) 0);
         }
@@ -419,6 +456,7 @@ public final class SessionIndex {
 
     private Rec decode(String slot, String raw) {
         Map<String, Object> map = open(NAMESPACE, slot, raw);
+        if (map == UNREADABLE) return MISSING;
         if (map == null) return null;
         Rec rec = new Rec();
         rec.raw = raw;
@@ -435,6 +473,7 @@ public final class SessionIndex {
 
     private List<String> members(String namespace, String slot, String raw) {
         Map<String, Object> map = open(namespace, slot, raw);
+        if (map == UNREADABLE) return MISSING_LIST;
         if (map == null || !(map.get("ids") instanceof List<?> list)) return null;
         List<String> out = new ArrayList<>();
         for (Object item : list) if (item instanceof String id) out.add(id);

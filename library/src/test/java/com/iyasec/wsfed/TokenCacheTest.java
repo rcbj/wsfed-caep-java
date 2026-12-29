@@ -6,7 +6,6 @@ package com.iyasec.wsfed;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -66,18 +65,23 @@ class TokenCacheTest {
         assertEquals(List.of("v", "kid", "nonce", "ct"), new ArrayList<>(envelope.keySet()));
         assertEquals(1L, ((Number) envelope.get("v")).longValue());
         assertFalse(one.contains("secret-value"));
-        assertEquals("secret-value", new String(CacheSeal.open(keys, "ns", "slot-a", one), StandardCharsets.UTF_8));
-        assertNull(CacheSeal.open(keys, "ns", "slot-b", one), "another slot");
-        assertNull(CacheSeal.open(keys, "other", "slot-a", one), "another namespace");
-        assertNull(CacheSeal.open(CacheKeyProvider.random(), "ns", "slot-a", one), "another key");
+        CacheSeal.Opened opened = CacheSeal.open(keys, "ns", "slot-a", one);
+        assertEquals(CacheSeal.Status.OPENED, opened.status());
+        assertEquals("secret-value", new String(opened.plaintext(), StandardCharsets.UTF_8));
+        assertFalse(opened.toString().contains("secret"));
+        assertEquals(CacheSeal.Status.BAD, CacheSeal.open(keys, "ns", "slot-b", one).status(), "another slot");
+        assertEquals(CacheSeal.Status.BAD, CacheSeal.open(keys, "other", "slot-a", one).status(), "another namespace");
+        assertEquals(CacheSeal.Status.MISSING_KEY, CacheSeal.open(CacheKeyProvider.random(), "ns", "slot-a", one).status(),
+                "a kid this provider does not hold");
         byte[] ct = java.util.Base64.getUrlDecoder().decode((String) envelope.get("ct"));
         ct[0] ^= 1;
         Map<String, Object> changed = new LinkedHashMap<>(envelope);
         changed.put("ct", CacheSeal.b64(ct));
         String flipped = Json.stringify(changed);
-        assertNull(CacheSeal.open(keys, "ns", "slot-a", flipped), "a changed byte");
-        assertNull(CacheSeal.open(keys, "ns", "slot-a", "1735689600000"), "a legacy plaintext entry");
-        assertNull(CacheSeal.open(null, "ns", "slot-a", one), "no provider");
+        assertEquals(CacheSeal.Status.BAD, CacheSeal.open(keys, "ns", "slot-a", flipped).status(), "a changed byte");
+        assertEquals(CacheSeal.Status.BAD, CacheSeal.open(keys, "ns", "slot-a", "1735689600000").status(), "a legacy plaintext entry");
+        assertEquals(CacheSeal.Status.BAD, CacheSeal.open(keys, "ns", "slot-a", "{not json").status(), "malformed");
+        assertThrows(WsFedError.class, () -> CacheSeal.open(null, "ns", "slot-a", one), "no provider");
     }
 
     @Test
@@ -274,16 +278,17 @@ class TokenCacheTest {
         String alice = "urn:uuid:alice";
         List<Case> cases = new ArrayList<>();
         cases.add(new Case("session_revoked", null, List.of("L-a1"), null));
-        for (String name : List.of("sessions_revoked", "account_disabled", "account_purged", "credential_compromise", "identifier_changed")) {
+        for (String name : List.of("sessions_revoked", "account_disabled", "account_purged", "credential_compromise")) {
             cases.add(new Case(name, null, List.of("L-a1", "L-a2"), null));
         }
-        cases.add(new Case("credential_change", null, List.of(), null));
-        cases.add(new Case("token_claims_change", null, List.of(), null));
         List<String> strict = new ArrayList<>(Events.DEFAULT_ENDING_EVENTS);
-        strict.add(Events.EVENT.get("credential_change"));
-        strict.add(Events.EVENT.get("token_claims_change"));
-        cases.add(new Case("credential_change", null, List.of("L-a1", "L-a2"), strict));
-        cases.add(new Case("token_claims_change", null, List.of("L-a1", "L-a2"), strict));
+        for (String name : List.of("credential_change", "token_claims_change", "identifier_changed")) {
+            cases.add(new Case(name, null, List.of(), null));
+            strict.add(Events.EVENT.get(name));
+        }
+        for (String name : List.of("credential_change", "token_claims_change", "identifier_changed")) {
+            cases.add(new Case(name, null, List.of("L-a1", "L-a2"), strict));
+        }
         for (Case one : cases) {
             try (SsfTest.Stub stub = SsfTest.Stub.start()) {
                 MemoryCacheStore backing = new MemoryCacheStore();
@@ -330,7 +335,7 @@ class TokenCacheTest {
             String slot = CacheSeal.slot(keys, SessionIndex.NAMESPACE, "L-old");
             String raw = backing.get(slot);
             Map<String, Object> entry = Json.object(Json.parse(new String(
-                    CacheSeal.open(keys, SessionIndex.NAMESPACE, slot, raw), StandardCharsets.UTF_8)));
+                    CacheSeal.open(keys, SessionIndex.NAMESPACE, slot, raw).plaintext(), StandardCharsets.UTF_8)));
             long dayAgo = System.currentTimeMillis() - 25L * 3_600_000L;
             entry.put("createdAt", dayAgo);
             entry.put("lastUsedAt", dayAgo);
@@ -342,6 +347,132 @@ class TokenCacheTest {
             assertFalse(writer.isTracked("L-old"));
             assertTrue(writer.isTracked("L-other"));
         }
+    }
+
+    @Test
+    void identifierChangedIsRequestedOnlyWhenEndOnNamesIt() throws Exception {
+        String changed = Events.EVENT.get("identifier_changed");
+        assertFalse(Events.DEFAULT_EVENTS_REQUESTED.contains(changed));
+        assertFalse(Events.DEFAULT_ENDING_EVENTS.contains(changed));
+        SignalsReceiver.Options plain = new SignalsReceiver.Options();
+        assertFalse(new SignalsReceiver("https://ssf.test", (ids, event) -> { }, plain).eventsRequested().contains(changed));
+        SignalsReceiver.Options ending = new SignalsReceiver.Options();
+        List<String> endOn = new ArrayList<>(Events.DEFAULT_ENDING_EVENTS);
+        endOn.add(changed);
+        ending.endOn = endOn;
+        assertTrue(new SignalsReceiver("https://ssf.test", (ids, event) -> { }, ending).eventsRequested().contains(changed));
+    }
+
+    /** Two keys, the second current, and one index key: what a process holds after a rotation. */
+    private static CacheKeyProvider rotated(boolean hasNew) {
+        byte[] old = new byte[32];
+        byte[] fresh = new byte[32];
+        byte[] index = new byte[32];
+        Arrays.fill(old, (byte) 61);
+        Arrays.fill(fresh, (byte) 62);
+        Arrays.fill(index, (byte) 63);
+        return hasNew
+                ? CacheKeyProvider.of(Map.of("old", old, "new", fresh), "new", index)
+                : CacheKeyProvider.of(Map.of("old", old), "old", index);
+    }
+
+    /** A process that has not yet received a rotated key keeps the entries sealed with it, and still finds them. */
+    @Test
+    void aProcessWithoutTheNewKidKeepsTheEntries() {
+        MemoryCacheStore backing = new MemoryCacheStore();
+        SessionIndex rotatedIndex = new SessionIndex(options(backing, rotated(true)));
+        SessionIndex lagging = new SessionIndex(options(backing, rotated(false)));
+        rotatedIndex.add(SessionIndex.trackedFrom("R-1", SsfTest.login("kim", "IDP-K1"), null, null));
+        int held = backing.size();
+        assertTrue(lagging.contains("R-1"), "tracked, though not readable here");
+        assertEquals(List.of(), lagging.byPerson("urn:uuid:kim"), "the list is sealed with the new kid too");
+        assertEquals(held, backing.size(), "nothing deleted");
+        assertTrue(rotatedIndex.contains("R-1"));
+        assertEquals(List.of("R-1"), rotatedIndex.byPerson("urn:uuid:kim"));
+        // A session the lagging process wrote under the old kid is read by both.
+        lagging.add(SessionIndex.trackedFrom("R-2", SsfTest.login("lee", null), null, null));
+        assertEquals(List.of("R-2"), rotatedIndex.byPerson("urn:uuid:lee"));
+    }
+
+    /** A key provider that cannot answer deletes nothing: the error propagates and the entries stay. */
+    @Test
+    void aProviderThatThrowsDeletesNothing() {
+        MemoryCacheStore backing = new MemoryCacheStore();
+        CacheKeyProvider good = shared((byte) 71);
+        CacheKeyProvider failing = new CacheKeyProvider() {
+            @Override public CacheKey current() { return good.current(); }
+            @Override public javax.crypto.SecretKey byId(String kid) { throw new IllegalStateException("key service unreachable"); }
+            @Override public javax.crypto.SecretKey indexKey() { return good.indexKey(); }
+        };
+        SessionIndex writer = new SessionIndex(options(backing, good));
+        SessionIndex broken = new SessionIndex(options(backing, failing));
+        writer.add(SessionIndex.trackedFrom("F-1", SsfTest.login("mia", null), null, null));
+        int held = backing.size();
+        assertThrows(IllegalStateException.class, () -> broken.byPerson("urn:uuid:mia"));
+        assertThrows(IllegalStateException.class, () -> broken.contains("F-1"));
+        assertEquals(held, backing.size());
+        assertEquals(List.of("F-1"), writer.byPerson("urn:uuid:mia"));
+        MemoryReplayCache replay = new MemoryReplayCache(backing, good);
+        MemoryReplayCache brokenReplay = new MemoryReplayCache(backing, failing);
+        Instant until = Instant.now().plusSeconds(300);
+        assertFalse(replay.checkAndRecord("F-assertion", until));
+        assertThrows(IllegalStateException.class, () -> brokenReplay.checkAndRecord("F-assertion", until));
+        assertTrue(replay.checkAndRecord("F-assertion", until), "still recorded");
+    }
+
+    /** An assertion recorded under a key another process lacks, or an entry changed in the store, is refused. */
+    @Test
+    void anUnreadableReplayEntryCountsAsRecorded() {
+        MemoryCacheStore backing = new MemoryCacheStore();
+        MemoryReplayCache rotatedCache = new MemoryReplayCache(backing, rotated(true));
+        MemoryReplayCache lagging = new MemoryReplayCache(backing, rotated(false));
+        Instant until = Instant.now().plusSeconds(300);
+        assertFalse(rotatedCache.checkAndRecord("idp A-1", until));
+        assertTrue(lagging.checkAndRecord("idp A-1", until), "missing kid: already recorded");
+        assertTrue(rotatedCache.checkAndRecord("idp A-1", until));
+        Visible visible = new Visible();
+        CacheKeyProvider keys = shared((byte) 81);
+        MemoryReplayCache cache = new MemoryReplayCache(visible, keys);
+        assertFalse(cache.checkAndRecord("idp A-2", until));
+        visible.map.replaceAll((slot, value) -> "{\"v\":1,\"kid\":\"k81\",\"nonce\":\"AAAAAAAAAAAAAAAA\",\"ct\":\"AAAA\"}");
+        assertTrue(cache.checkAndRecord("idp A-2", until), "a changed entry: already recorded");
+        Visible plainStore = new Visible();
+        MemoryReplayCache plain = new MemoryReplayCache(plainStore, null);
+        assertFalse(plain.checkAndRecord("idp A-3", until));
+        plainStore.map.replaceAll((slot, value) -> "not a number");
+        assertTrue(plain.checkAndRecord("idp A-3", until), "plaintext that does not parse: already recorded");
+    }
+
+    /**
+     * Under eviction, every session the index still holds is found by each of
+     * its fields, and an evicted session leaves its lists, so the lists never
+     * outgrow three per live session.
+     */
+    @Test
+    void evictedSessionsLeaveTheirListsAndLiveOnesStayFindable() throws Exception {
+        SessionIndex index = new SessionIndex(20);
+        for (int i = 0; i < 200; i++) {
+            SessionIndex.Session session = new SessionIndex.Session();
+            session.localId = "E-" + i;
+            session.person = "urn:uuid:p" + (i % 7);
+            session.email = "e" + i + "@example.com";
+            session.idpSession = "S-" + i;
+            index.add(session);
+        }
+        int live = 0;
+        for (int i = 0; i < 200; i++) {
+            String id = "E-" + i;
+            if (!index.contains(id)) continue;
+            live++;
+            assertTrue(index.byPerson("urn:uuid:p" + (i % 7)).contains(id), id);
+            assertEquals(List.of(id), index.byEmail("e" + i + "@example.com"));
+            assertEquals(List.of(id), index.byIdpSession("S-" + i));
+        }
+        assertEquals(20, live);
+        Field field = SessionIndex.class.getDeclaredField("lists");
+        field.setAccessible(true);
+        int lists = ((MemoryCacheStore) field.get(index)).size();
+        assertTrue(lists <= 20 * 2 + 7, "lists held: " + lists);
     }
 
     /** Sign-outs and revocations racing across two instances over one store leave no session behind. */

@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.wsfed;
 
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 
 /**
  * The default {@link CacheStore}: this process's memory, bounded at insert.
@@ -34,6 +37,7 @@ public final class MemoryCacheStore implements CacheStore {
 
     private final int max;
     private final WhenFull whenFull;
+    private final BiConsumer<String, String> onEvict;
     private final Map<String, Entry> entries = new LinkedHashMap<>();
 
     /** A store of at most 100000 entries that forgets the oldest when full. */
@@ -46,13 +50,29 @@ public final class MemoryCacheStore implements CacheStore {
      * @param whenFull what an insert into a full store does
      */
     public MemoryCacheStore(int max, WhenFull whenFull) {
+        this(max, whenFull, null);
+    }
+
+    /**
+     * @param max the most entries it holds
+     * @param whenFull what an insert into a full store does
+     * @param onEvict told the slot and value of every entry an insert sweeps
+     *     (expired) or evicts (oldest), after this store's monitor is released,
+     *     so it may call back into the store; null for none
+     */
+    public MemoryCacheStore(int max, WhenFull whenFull, BiConsumer<String, String> onEvict) {
         if (max < 1) throw new WsFedError("config", "a cache store holds at least one entry");
         this.max = max;
         this.whenFull = whenFull == null ? WhenFull.EVICT_OLDEST : whenFull;
+        this.onEvict = onEvict;
     }
 
     @Override
     public synchronized String get(String slot) {
+        return getLocked(slot);
+    }
+
+    private String getLocked(String slot) {
         Entry entry = slot == null ? null : entries.get(slot);
         if (entry == null) return null;
         if (entry.expired(System.currentTimeMillis())) {
@@ -63,11 +83,19 @@ public final class MemoryCacheStore implements CacheStore {
     }
 
     @Override
-    public synchronized void put(String slot, String value, long expiresAtMs) {
+    public void put(String slot, String value, long expiresAtMs) {
         if (slot == null || value == null) return;
+        List<String[]> gone = new ArrayList<>();
+        synchronized (this) {
+            putLocked(slot, value, expiresAtMs, gone);
+        }
+        tell(gone);
+    }
+
+    private void putLocked(String slot, String value, long expiresAtMs, List<String[]> gone) {
         // A rewrite moves the entry to the newest end, so eviction takes the
         // entry least recently written.
-        if (entries.remove(slot) == null) makeRoom();
+        if (entries.remove(slot) == null) makeRoom(gone);
         entries.put(slot, new Entry(value, expiresAtMs));
     }
 
@@ -77,16 +105,32 @@ public final class MemoryCacheStore implements CacheStore {
     }
 
     @Override
-    public synchronized boolean compareAndSet(String slot, String expected, String next, long expiresAtMs) {
+    public boolean compareAndSet(String slot, String expected, String next, long expiresAtMs) {
         if (slot == null) return false;
-        String now = get(slot);
-        if (expected == null ? now != null : !expected.equals(now)) return false;
-        if (next == null) {
-            entries.remove(slot);
-        } else {
-            put(slot, next, expiresAtMs);
+        List<String[]> gone = new ArrayList<>();
+        synchronized (this) {
+            String now = getLocked(slot);
+            if (expected == null ? now != null : !expected.equals(now)) return false;
+            if (next == null) {
+                entries.remove(slot);
+            } else {
+                putLocked(slot, next, expiresAtMs, gone);
+            }
         }
+        tell(gone);
         return true;
+    }
+
+    private void tell(List<String[]> gone) {
+        if (onEvict == null) return;
+        for (String[] entry : gone) {
+            try {
+                onEvict.accept(entry[0], entry[1]);
+            } catch (RuntimeException err) {
+                // The insert has happened; a listener's failure is recorded, not thrown.
+                Caught.warn(err);
+            }
+        }
     }
 
     /**
@@ -99,18 +143,26 @@ public final class MemoryCacheStore implements CacheStore {
         return entries.size();
     }
 
-    private void makeRoom() {
+    private void makeRoom(List<String[]> gone) {
         if (entries.size() < max) return;
         long now = System.currentTimeMillis();
         Iterator<Map.Entry<String, Entry>> it = entries.entrySet().iterator();
         while (it.hasNext()) {
-            if (it.next().getValue().expired(now)) it.remove();
+            Map.Entry<String, Entry> entry = it.next();
+            if (entry.getValue().expired(now)) {
+                if (onEvict != null) gone.add(new String[] {entry.getKey(), entry.getValue().value});
+                it.remove();
+            }
         }
         if (entries.size() < max) return;
         if (whenFull == WhenFull.REFUSE) {
             throw new WsFedError("replay", "the cache holds " + max + " live entries and cannot record another");
         }
-        while (entries.size() >= max) entries.remove(entries.keySet().iterator().next());
+        while (entries.size() >= max) {
+            String oldest = entries.keySet().iterator().next();
+            Entry entry = entries.remove(oldest);
+            if (onEvict != null) gone.add(new String[] {oldest, entry.value});
+        }
     }
 
     @Override

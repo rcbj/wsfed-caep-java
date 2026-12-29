@@ -73,7 +73,7 @@ The `Concurrency*` tests in `library/src/test` and `demo/src/test` hold these: e
 
 ## The replay cache and the session index
 
-Both are sealed with AES-256-GCM under a random in-memory key and keyed by HMAC-SHA-256 slots, never by an assertion id, session id, person or address. Index entries have an absolute lifetime (30 days) and an opt-in idle timeout (off by default), checked at the read (`tokenCache.absoluteLifetimeSec`, `tokenCache.idleTimeoutSec`, `0` is off). Shared Signals events remove sessions through the store, and `identifier-changed` now ends sessions too. A store several processes share and its key provider are opt-in. See [The replay cache and the session index](docs/token-cache.md).
+Both are sealed with AES-256-GCM under a random in-memory key and keyed by HMAC-SHA-256 slots, never by an assertion id, session id, person or address. Index entries have an absolute lifetime (30 days) and an opt-in idle timeout (off by default), checked at the read (`tokenCache.absoluteLifetimeSec`, `tokenCache.idleTimeoutSec`, `0` is off). Shared Signals events remove sessions through the store. `credential-change`, `token-claims-change` and `identifier-changed` end sessions only when they are named in `endOn`. A store several processes share and its key provider are opt-in. See [The replay cache and the session index](docs/token-cache.md).
 
 ## Signature and encryption algorithms
 

@@ -39,7 +39,7 @@ Nothing below needs configuration, an external service or a dependency.
 | `tokenCache.absoluteLifetimeSec` (JSON) | `2592000` | The session index forgets an entry this long after the sign-in. `0` is off. |
 | `SessionIndex.Options.from(resolved)` | | The two lifetimes from the relying party's configuration. |
 | `SessionIndex.Options.idleTimeoutMs`, `.absoluteLifetimeMs` | 0 (off), 30 days | The same in milliseconds, set in code. |
-| `SessionIndex.Options.max`, `new SessionIndex(max)` | `100000` | The most sessions the default memory store holds; the oldest is forgotten past it. |
+| `SessionIndex.Options.max`, `new SessionIndex(max)` | `100000` | The most sessions the default memory store holds; the oldest is forgotten past it, and taken out of its person, address and identity-provider-session lists at the same time. Those lists hold at most three per live session, so a list is never evicted while a session it names is kept. |
 | `SessionIndex.Options.store` | this process's memory | A `CacheStore` several processes share (opt-in). |
 | `SessionIndex.Options.keys` | a random key | A `CacheKeyProvider` for that shared store (opt-in). |
 | `new MemoryReplayCache(max)` | `10000` | The most live assertions; another is refused with a `replay` error. |
@@ -71,7 +71,15 @@ SessionIndex index = new SessionIndex(options);
 
 Or implement `CacheKeyProvider` over a KMS: `current()` returns the key new entries are sealed with, `byId(kid)` the key an envelope names, and `indexKey()` the HMAC key for slots. Rotation: write with the new key and keep answering `byId` for the old one until its entries have expired. **Never change `indexKey()`.** It decides every slot, and changing it loses every entry.
 
-With an application store and **no** provider, entries stay plaintext as before, keys are SHA-256 slots, and the library logs one warning per cache or index naming the option to set (`new MemoryReplayCache(store, keys)`, `SessionIndex.Options.keys`). With a provider, an entry that does not open (another key, a changed byte, another slot, a plaintext entry from before) counts as no entry and is deleted. It never becomes an error the application has to handle.
+With an application store and **no** provider, entries stay plaintext as before, keys are SHA-256 slots, and the library logs one warning per cache or index naming the option to set (`new MemoryReplayCache(store, keys)`, `SessionIndex.Options.keys`). With a provider, an entry is read one of three ways:
+
+| What is found | Session index | Replay cache |
+|---|---|---|
+| The envelope opens | used | used |
+| Its `kid` is one the provider does not hold (a rolling rotation, where another process already has the new key) | kept, never deleted. `contains` answers true. A list that cannot be read is left unchanged. A session named by a readable list is reported to the receiver, so a revocation still ends it. | counts as already recorded, so the assertion is refused |
+| Bad: malformed, a plaintext entry from before, or a tag that fails under a key the provider holds (a changed byte, another slot or store) | counts as no entry and is deleted | counts as already recorded until the store forgets it (the assertion's expiry) |
+
+An exception from the provider's `byId` (a KMS that cannot answer) propagates. Nothing is deleted, and the request or event fails rather than proceeding without the entry.
 
 ## The envelope
 
@@ -88,15 +96,16 @@ When the application runs a `SignalsReceiver`, an event removes the sessions it 
 | Event | Sessions it ends by default |
 |---|---|
 | CAEP `session-revoked` | the identity-provider session the subject names; with none named, every session of the person or address |
-| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | every session of the person or address |
-| CAEP `credential-change`, `token-claims-change` | none: the event is reported with the sessions it names. Add them to `endOn` to end those sessions. |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every session of the person or address |
+| CAEP `credential-change`, `token-claims-change`, RISC `identifier-changed` | none: the event is reported with the sessions it names. Add them to `endOn` to end those sessions. |
 
-`identifier-changed` is new in both the default requested events and the default ending events. A session tracked under the old identifier would otherwise stay under a name no later event uses. `credential-change` and `token-claims-change` do not end sessions by default. A WS-Federation session holds no token that could be refreshed, and ending it on every password change would sign people out who are expected to stay signed in. To end them:
+The default requested and ending events are as before, so an existing stream is not changed on upgrade. A WS-Federation session holds no token that could be refreshed, and ending it on every password change would sign out people who expect to stay signed in. To end sessions on these events, name them in `endOn`. When `eventsRequested` is left at its default, an event named in `endOn` is also requested:
 
 ```java
 List<String> endOn = new ArrayList<>(Events.DEFAULT_ENDING_EVENTS);
 endOn.add(Events.EVENT.get("credential_change"));
 endOn.add(Events.EVENT.get("token_claims_change"));
+endOn.add(Events.EVENT.get("identifier_changed")); // the sessions tracked under the old identifier
 options.endOn = endOn;
 ```
 

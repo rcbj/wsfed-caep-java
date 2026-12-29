@@ -16,7 +16,8 @@ import java.util.Arrays;
  * <p>Each id is kept under its slot (HMAC-SHA-256 under the provider's index
  * key), never as itself, until the assertion's own expiry; no idle timeout or
  * absolute lifetime shortens that, because forgetting a live assertion early
- * would accept it a second time. The insert is one compare-and-set, so two
+ * would accept it a second time. An entry this process cannot read counts as
+ * already recorded. The insert is one compare-and-set, so two
  * requests carrying the same assertion at once cannot both be accepted.
  */
 public final class MemoryReplayCache {
@@ -88,12 +89,18 @@ public final class MemoryReplayCache {
         }
     }
 
-    /** The expiry an entry holds, or 0 when it does not open (it is then overwritten). */
+    /**
+     * The expiry an entry holds. An entry this process cannot read (sealed
+     * with a key it does not hold, changed, or not a number) counts as
+     * already recorded, for as long as the store keeps it: refusing an
+     * assertion that may have been accepted is the safe answer.
+     */
     private long decode(String slot, String held) {
         String text = held;
         if (keys != null) {
-            byte[] plain = CacheSeal.open(keys, NAMESPACE, slot, held);
-            if (plain == null) return 0;
+            CacheSeal.Opened opened = CacheSeal.open(keys, NAMESPACE, slot, held);
+            if (opened.status() != CacheSeal.Status.OPENED) return Long.MAX_VALUE;
+            byte[] plain = opened.plaintext();
             text = new String(plain, StandardCharsets.UTF_8);
             Arrays.fill(plain, (byte) 0);
         }
@@ -101,7 +108,7 @@ public final class MemoryReplayCache {
             return Long.parseLong(text);
         } catch (NumberFormatException err) {
             Caught.warn(err);
-            return 0;
+            return Long.MAX_VALUE;
         }
     }
 

@@ -136,6 +136,10 @@ public final class SignalsReceiver {
         this.tls = opts.tls;
         this.headers = opts.headers;
         List<String> requested = opts.eventsRequested == null ? new ArrayList<>(Events.DEFAULT_EVENTS_REQUESTED) : new ArrayList<>(opts.eventsRequested);
+        if (opts.eventsRequested == null && opts.endOn != null) {
+            // An event the application asks to end sessions on is one the stream must carry.
+            for (String event : opts.endOn) if (event != null && !requested.contains(event)) requested.add(event);
+        }
         Pep given = opts.pep;
         Pep kept = null;
         if (given != null) {
