@@ -7,13 +7,18 @@ import com.iyasec.wsfed.Caught;
 import com.iyasec.wsfed.Json;
 import com.iyasec.wsfed.JwsAlgorithms;
 import com.iyasec.wsfed.WsFedError;
+import com.iyasec.wsfed.crypto.JoseVerifiers;
+import com.nimbusds.jwt.SignedJWT;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
-/** Verify a Security Event Token (compact JWS). none and HMAC are refused. */
+/**
+ * Verify a Security Event Token (compact JWS). none and HMAC are refused. This class is
+ * the policy (the algorithm allow-list, {@code crit}, which JWKS keys may be tried); Nimbus
+ * JOSE+JWT parses the token and verifies it, through {@code crypto.JoseVerifiers}.
+ */
 public final class Jws {
     /** Every algorithm a Security Event Token may be signed with (JwsAlgorithms.ASYMMETRIC). */
     public static final List<String> SUPPORTED = JwsAlgorithms.ASYMMETRIC;
@@ -58,11 +63,19 @@ public final class Jws {
         if (candidates.isEmpty()) {
             throw new WsFedError("signature", "the transmitter publishes no " + kty + " signing key" + (kid == null ? "" : " with kid " + kid));
         }
-        byte[] signature = b64(parts[2], "signature");
-        byte[] input = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII);
-        for (Map<String, Object> jwk : candidates) {
-            if (JwsAlgorithms.verify(jwk, name, input, signature)) return new Verified(header, payload);
+        b64(parts[2], "signature");
+        SignedJWT jws;
+        try {
+            jws = SignedJWT.parse(token);
+            jws.getJWTClaimsSet();
+        } catch (java.text.ParseException err) {
+            Caught.error(err);
+            throw new WsFedError("signature", "the SET is not a valid JWS: " + err.getMessage(), err);
         }
+        if (!name.equals(jws.getHeader().getAlgorithm().getName())) {
+            throw new WsFedError("signature", "the SET is not a valid JWS");
+        }
+        if (JoseVerifiers.verify(jws, candidates)) return new Verified(header, payload);
         throw new WsFedError("signature", "the SET's signature does not verify against the transmitter's keys");
     }
 
@@ -81,9 +94,8 @@ public final class Jws {
     }
 
     private static byte[] b64(String value, String what) {
-        if (!value.matches("[A-Za-z0-9_-]*")) throw new WsFedError("signature", "the SET's " + what + " is not base64url");
         try {
-            return Base64.getUrlDecoder().decode(value);
+            return com.iyasec.wsfed.crypto.Base64Url.decode(value);
         } catch (IllegalArgumentException err) {
             Caught.error(err);
             throw new WsFedError("signature", "the SET's " + what + " is not base64url", err);
