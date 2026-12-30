@@ -227,6 +227,11 @@ public final class HttpClient {
         } catch (java.net.http.HttpTimeoutException err) {
             Caught.error(err);
             throw new WsFedError(code, uri + " did not answer within " + (TIMEOUT_MS / 1000) + " s", err);
+        } catch (InterruptedException err) {
+            // The caller asked to stop: keep the interrupt for it to see.
+            Thread.currentThread().interrupt();
+            Caught.error(err);
+            throw new WsFedError(code, uri + ": interrupted", err);
         } catch (Exception err) {
             Caught.error(err);
             throw new WsFedError(code, uri + ": " + err.getMessage(), err);

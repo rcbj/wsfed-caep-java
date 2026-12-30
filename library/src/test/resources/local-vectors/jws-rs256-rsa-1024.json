@@ -1,0 +1,8 @@
+{
+  "description": "An RS256 Security Event Token really signed with a 1024-bit RSA key; the key is below the 2048-bit minimum, so the SET is refused.",
+  "alg": "RS256",
+  "modulus_bits": 1024,
+  "jwks": {"keys": [{"kty": "RSA", "kid": "rsa-1024", "use": "sig", "alg": "RS256", "n": "sYVWgYvPB77ESG4PnikLWiIdUN-f22nfx5uvxreQ6hPsIAqMMaWnnTmOllWXhobsvKdigyyih7d0HrBXsaWU6KNubHTrJtf6tyfRR69IAN_saPBYnLdeB1cBWP-PGxbvFgso0ycPBp7AZej7nTbil4vapk5EZJYHwpmWQydqKF8", "e": "AQAB"}]},
+  "token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlY2V2ZW50K2p3dCIsImtpZCI6InJzYS0xMDI0In0.eyJpc3MiOiJodHRwczovL3N0cy5leGFtcGxlLnRlc3QvcmVhbG1zL2ludGVyb3AiLCJqdGkiOiJyc2EtMTAyNC12ZWN0b3IiLCJpYXQiOjE3NjcwNTI4MDB9.QAGti2cOdcHWsxbFcT4CXRSaVOQ42V25kSks60fb14Ej96kEbSpeTEtvIPO_M_fR83VIX4QeYZ5fbeqZoWS_P_sQmS_zGK_pIsXmmnA0K4sojfpllyw3r12tPw6j3DAlEfln7SwPKRFcaER0nVfAIBERQN8GJgFZ1K8kSkilVX4",
+  "expect": "invalid"
+}

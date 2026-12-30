@@ -258,9 +258,10 @@ public final class StubIdp {
         child(doc, transforms, "Transform").setAttribute("Algorithm", XmlSignature.EXC_C14N);
         child(doc, reference, "DigestMethod").setAttribute("Algorithm", "http://www.w3.org/2001/04/xmlenc#sha256");
         child(doc, reference, "DigestValue");
+        // XML Signature's schema order: SignedInfo, SignatureValue, KeyInfo.
+        child(doc, signature, "SignatureValue");
         Element data = child(doc, child(doc, child(doc, signature, "KeyInfo"), "X509Data"), "X509Certificate");
         data.setTextContent(pemBody(cert));
-        child(doc, signature, "SignatureValue");
         return signature;
     }
 
